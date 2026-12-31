@@ -44,6 +44,9 @@ jobs:
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          # The legacy `tools` package was removed from current Android SDK repositories.
+          packages: platform-tools
 
       - name: Install Android SDK platforms & build-tools
         run: |
@@ -76,6 +79,21 @@ jobs:
 
       - name: TypeScript check (lint)
         run: npm run lint
+
+      - name: Start API server for integration tests
+        run: |
+          npm run start > /tmp/mostanad-api.log 2>&1 &
+          echo $! > /tmp/mostanad-api.pid
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:3000/api/health > /dev/null; then
+              echo "API server is healthy."
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "API server did not become healthy."
+          cat /tmp/mostanad-api.log
+          exit 1
 
       - name: Run automated API & config tests
         run: npm test
