@@ -7,8 +7,8 @@ android {
         applicationId "com.mostanad.translator"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 2
-        versionName "1.1"
+        versionCode 3
+        versionName "1.2"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             // Support both 32-bit ARM and 64-bit ARM devices (plus emulator ABIs)

@@ -19,14 +19,67 @@
             android:theme="@style/AppTheme.NoActionBarLaunch"
             android:launchMode="singleTask"
             android:windowSoftInputMode="adjustResize"
-            android:exported="true">
+            android:exported="true" />
 
+        <!-- Default Launcher Icon (Image 1: Green Translate Circle) -->
+        <activity-alias
+            android:name=".MainActivityAliasDefault"
+            android:enabled="true"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:roundIcon="@mipmap/ic_launcher_round"
+            android:label="@string/title_activity_main"
+            android:targetActivity=".MainActivity">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+        </activity-alias>
 
-        </activity>
+        <!-- Preset Icon 2: Happy Laugh Emoji -->
+        <activity-alias
+            android:name=".MainActivityAliasHappyLaugh"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_preset_laugh"
+            android:roundIcon="@mipmap/ic_launcher_preset_laugh_round"
+            android:label="@string/title_activity_main"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <!-- Preset Icon 3: Happy Smile Emoji -->
+        <activity-alias
+            android:name=".MainActivityAliasHappySmile"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_preset_smile"
+            android:roundIcon="@mipmap/ic_launcher_preset_smile_round"
+            android:label="@string/title_activity_main"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <!-- Preset Icon 4: Happy Open Emoji -->
+        <activity-alias
+            android:name=".MainActivityAliasHappyOpen"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_preset_open"
+            android:roundIcon="@mipmap/ic_launcher_preset_open_round"
+            android:label="@string/title_activity_main"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
 
         <provider
             android:name="androidx.core.content.FileProvider"
@@ -45,6 +98,8 @@
     <!-- Legacy storage permissions for Android 6-10 only (MediaStore is used on Android 10+) -->
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <!-- Required on Android 8+ ONLY to launch the official system installer after user taps Update -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!-- Android 11+ package visibility for opening/sharing translated documents -->
     <queries>
@@ -64,5 +119,6 @@
             <action android:name="android.intent.action.SEND" />
             <data android:mimeType="*/*" />
         </intent>
+        <package android:name="com.emeint.android.myservices" />
     </queries>
 </manifest>

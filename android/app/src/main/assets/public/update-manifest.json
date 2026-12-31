@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "applicationId": "com.mostanad.translator",
+  "versionCode": 3,
+  "versionName": "1.2",
+  "releaseDate": "2026-12-31",
+  "changelogAr": [
+    "إضافة محرك التعرف الضوئي المحلي (OCR) لملفات PDF المصوّرة وسكان الكاميرا",
+    "إضافة شريط تنقل بـ 6 تبويبات و12 نمطاً جاهزاً وأنماط مخصصة و11 خطاً مرخصاً",
+    "إضافة قسم دعم التطوير عبر Vodafone Cash ونظام فحص وتحديث APK الموثوق"
+  ],
+  "apkUrl": "",
+  "sha256": "",
+  "sizeBytes": 0,
+  "signerSha256": "",
+  "manualUrl": "https://github.com/mohamedtaher3511-hub/-/releases/latest"
+}

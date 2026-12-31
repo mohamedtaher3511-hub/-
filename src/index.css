@@ -1,4 +1,29 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* Licensed offline Arabic fonts (OFL-1.1) — 400 & 700 weights only to keep APK lean */
+@import "@fontsource/noto-sans-arabic/arabic-400.css";
+@import "@fontsource/noto-sans-arabic/arabic-700.css";
+@import "@fontsource/noto-naskh-arabic/arabic-400.css";
+@import "@fontsource/noto-naskh-arabic/arabic-700.css";
+@import "@fontsource/amiri/arabic-400.css";
+@import "@fontsource/amiri/arabic-700.css";
+@import "@fontsource/cairo/arabic-400.css";
+@import "@fontsource/cairo/arabic-700.css";
+@import "@fontsource/tajawal/arabic-400.css";
+@import "@fontsource/tajawal/arabic-700.css";
+
+/* Licensed offline English fonts (OFL-1.1 / Apache-2.0) — latin 400 & 700 weights only */
+@import "@fontsource/inter/latin-400.css";
+@import "@fontsource/inter/latin-700.css";
+@import "@fontsource/roboto/latin-400.css";
+@import "@fontsource/roboto/latin-700.css";
+@import "@fontsource/lato/latin-400.css";
+@import "@fontsource/lato/latin-700.css";
+@import "@fontsource/open-sans/latin-400.css";
+@import "@fontsource/open-sans/latin-700.css";
+@import "@fontsource/merriweather/latin-400.css";
+@import "@fontsource/merriweather/latin-700.css";
 
 :root {
   --bg-canvas: #F2F7F3;
@@ -7,19 +32,38 @@
   --border-hairline: #D6E4DA;
   --green-primary: #2B7A56;
   --green-hover: #226345;
+  --accent-primary: #2B7A56;
+  --accent-hover: #226345;
+  --accent-fg: #FFFFFF;
   --text-primary: #16241B;
-  --text-muted: #5F7366;
+  --text-muted: #556B5D;
+  --nav-bg: #FFFFFF;
+  --danger-bg: #FDF2F2;
+  --danger-border: #F2D5D4;
+  --danger-text: #9E3432;
+  --app-font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Geeza Pro", "Noto Sans Arabic", system-ui, sans-serif;
+  --app-font-size: 15px;
+  --app-font-weight: 400;
 }
 
 html,
 body {
   background-color: var(--bg-canvas);
   color: var(--text-primary);
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Geeza Pro", "Helvetica Neue", system-ui, sans-serif;
+  font-family: var(--app-font-family);
+  font-size: var(--app-font-size);
+  font-weight: var(--app-font-weight);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   overscroll-behavior-y: none;
   -webkit-tap-highlight-color: transparent;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: var(--app-font-family);
 }
 
 .safe-area-pad {
@@ -35,6 +79,46 @@ body {
 
 .safe-area-bottom {
   padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* Theme utility helpers using CSS custom properties for clean 12-theme + custom theme switching */
+.app-canvas {
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+}
+.app-surface {
+  background-color: var(--bg-surface);
+  border-color: var(--border-hairline);
+  color: var(--text-primary);
+}
+.app-soft {
+  background-color: var(--bg-soft);
+  color: var(--text-primary);
+}
+.app-border {
+  border-color: var(--border-hairline);
+}
+.app-muted {
+  color: var(--text-muted);
+}
+.app-accent-text {
+  color: var(--accent-primary);
+}
+.app-accent-btn {
+  background-color: var(--accent-primary);
+  color: var(--accent-fg);
+}
+.app-accent-btn:hover {
+  background-color: var(--accent-hover);
+}
+.app-nav {
+  background-color: var(--nav-bg);
+  border-color: var(--border-hairline);
+}
+.app-danger {
+  background-color: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger-text);
 }
 
 @media (prefers-reduced-motion: reduce) {

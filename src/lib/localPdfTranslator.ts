@@ -8,8 +8,14 @@ import {
   type LocalTranslateBatchFn,
 } from "./localDocTranslator.ts";
 import { isLikelyScannedPdf, ScannedPdfError } from "./pdfScannedCheck.ts";
+import {
+  createOfflineOcrWorker,
+  extractLinesFromOcrData,
+  OcrModelMissingError,
+  translateCodeToOcrCode,
+} from "./ocrEngine.ts";
 
-export { ScannedPdfError, isLikelyScannedPdf };
+export { ScannedPdfError, OcrModelMissingError, isLikelyScannedPdf };
 
 let workerConfigured = false;
 function ensurePdfWorker(): void {
@@ -34,6 +40,10 @@ export interface LocalPdfTranslationOptions {
   targetLang: string;
   targetRtl: boolean;
   bilingual: boolean;
+  /** Enables real offline Tesseract.js OCR when PDF contains scanned image pages */
+  enableOcr?: boolean;
+  /** OCR language codes (e.g. ["ara", "eng"]). Auto-inferred from sourceLang when omitted */
+  ocrLangs?: string[];
   translateBatch: LocalTranslateBatchFn;
   onProgress?: (fraction: number, stageText: string) => void;
   isCancelled?: () => boolean;
@@ -345,8 +355,106 @@ export async function translateLocalPdf(
       page.cleanup();
     }
 
+    let usedOcr = false;
+    const warnings: string[] = [];
+    const perPageOcrLines: Array<Array<{ text: string; x0: number; y0: number; x1: number; y1: number; scale: number }>> = [];
+
     if (isLikelyScannedPdf(totalExtractableChars, numPages, true)) {
-      throw new ScannedPdfError(numPages, totalExtractableChars);
+      if (opts.enableOcr === false) {
+        throw new ScannedPdfError(numPages, totalExtractableChars);
+      }
+
+      const inferredOcr = opts.ocrLangs && opts.ocrLangs.length > 0
+        ? opts.ocrLangs
+        : (() => {
+            const srcOcr = translateCodeToOcrCode(opts.sourceLang);
+            if (srcOcr) return [srcOcr];
+            return ["eng", "ara"];
+          })();
+
+      opts.onProgress?.(0.06, "تم اكتشاف PDF مصوّر — جاري تشغيل OCR محلياً...");
+      const ocrWorker = await createOfflineOcrWorker(inferredOcr, (frac, label) => {
+        opts.onProgress?.(0.06 + frac * 0.04, label);
+      });
+
+      usedOcr = true;
+      const ocrScale = numPages > 8 ? 1.4 : 1.75;
+      try {
+        for (let p = 1; p <= numPages; p++) {
+          if (opts.isCancelled?.()) {
+            return {
+              outputBytes: new Uint8Array(0),
+              mimeType: "application/pdf",
+              outputFilename: opts.filename,
+              previewHtml: null,
+              previewText: null,
+              originalPreviewHtml: null,
+              originalPreviewText: null,
+              translatedSegments: 0,
+              warnings: [],
+              cancelled: true,
+            };
+          }
+          opts.onProgress?.(
+            0.08 + ((p - 1) / numPages) * 0.36,
+            `التعرف الضوئي (OCR) صفحة ${p} من ${numPages}...`
+          );
+
+          const page = await pdf.getPage(p);
+          const viewport = page.getViewport({ scale: ocrScale });
+          const canvas = document.createElement("canvas");
+          canvas.width = Math.ceil(viewport.width);
+          canvas.height = Math.ceil(viewport.height);
+          const ctx = canvas.getContext("2d");
+
+          if (!ctx) {
+            page.cleanup();
+            warnings.push(`تعذر تجهيز صفحة ${p} للتعرف الضوئي.`);
+            perPageOcrLines.push([]);
+            continue;
+          }
+
+          await page.render({ canvasContext: ctx, viewport, canvas }).promise;
+          try {
+            const ocrRes = await ocrWorker.recognize(canvas, {}, { text: true, blocks: true });
+            const parsed = extractLinesFromOcrData(ocrRes.data);
+            if (parsed.warning) {
+              warnings.push(`صفحة ${p}: ${parsed.warning}`);
+            }
+            const pageLines = parsed.lines.map((l) => ({
+              text: l.text,
+              x0: l.x0,
+              y0: l.y0,
+              x1: l.x1,
+              y1: l.y1,
+              scale: ocrScale,
+            }));
+            perPageOcrLines.push(pageLines);
+            for (const l of pageLines) {
+              const clean = l.text.trim();
+              if (isTranslatableLine(clean) && !seen.has(clean)) {
+                seen.add(clean);
+                uniqueLines.push(clean);
+              }
+            }
+          } catch {
+            warnings.push(`تعذر التعرف على النص في صفحة ${p} (قد تكون الصورة غير واضحة أو تالفة).`);
+            perPageOcrLines.push([]);
+          } finally {
+            canvas.width = 0;
+            canvas.height = 0;
+            page.cleanup();
+          }
+        }
+      } finally {
+        await ocrWorker.terminate().catch(() => {});
+      }
+
+      if (uniqueLines.length === 0) {
+        throw new Error(
+          "تم تشغيل OCR محلياً لكن لم يُعثر على نص واضح قابل للترجمة في صفحات ملف PDF المصوّر."
+        );
+      }
     }
 
     // Translate all unique lines in low-RAM batches
@@ -450,40 +558,72 @@ export async function translateLocalPdf(
         );
       }
 
-      const blocks = perPageBlocks[p - 1] || [];
-      for (const b of blocks) {
-        const clean = b.text.trim();
-        const translated = translations.get(clean);
-        if (!translated || translated.trim() === clean) continue;
+      if (usedOcr) {
+        const ocrLines = perPageOcrLines[p - 1] || [];
+        for (const l of ocrLines) {
+          const clean = l.text.trim();
+          const translated = translations.get(clean);
+          if (!translated || translated.trim() === clean) continue;
+          const ratio = renderScale / l.scale;
+          const left = l.x0 * ratio;
+          const top = l.y0 * ratio;
+          const boxW = Math.max(18, (l.x1 - l.x0) * ratio);
+          const boxH = Math.max(12, (l.y1 - l.y0) * ratio);
 
-        const [a, bCoeff, cCoeff, dCoeff, eCoeff, fCoeff] = viewport.transform;
-        const px1 = a * b.x + cCoeff * (b.y - b.height * 0.25) + eCoeff;
-        const py1 = bCoeff * b.x + dCoeff * (b.y - b.height * 0.25) + fCoeff;
-        const px2 = a * (b.x + b.width) + cCoeff * (b.y + b.height * 0.95) + eCoeff;
-        const py2 = bCoeff * (b.x + b.width) + dCoeff * (b.y + b.height * 0.95) + fCoeff;
-        const left = Math.min(px1, px2);
-        const top = Math.min(py1, py2);
-        const boxW = Math.max(14, Math.abs(px2 - px1));
-        const boxH = Math.max(10, Math.abs(py2 - py1));
+          const bg = sampleBackgroundColor(ctx, left, top, boxW, boxH, canvas.width, canvas.height);
+          const fg = getContrastingTextColor(bg);
+          ctx.fillStyle = bg;
+          ctx.fillRect(left - 2, top - 2, boxW + 4, boxH + 4);
 
-        const bg = sampleBackgroundColor(ctx, left, top, boxW, boxH, canvas.width, canvas.height);
-        const fg = getContrastingTextColor(bg);
+          const displayStr = opts.bilingual ? `${clean} / ${translated}` : translated;
+          drawFittedTextInBox(
+            ctx,
+            displayStr,
+            left,
+            top,
+            opts.bilingual ? Math.min(canvas.width - left - 8, boxW * 1.35) : boxW,
+            boxH,
+            Math.max(10, boxH * 0.72),
+            opts.targetRtl,
+            fg
+          );
+        }
+      } else {
+        const blocks = perPageBlocks[p - 1] || [];
+        for (const b of blocks) {
+          const clean = b.text.trim();
+          const translated = translations.get(clean);
+          if (!translated || translated.trim() === clean) continue;
 
-        ctx.fillStyle = bg;
-        ctx.fillRect(left - 2, top - 2, boxW + 4, boxH + 4);
+          const [a, bCoeff, cCoeff, dCoeff, eCoeff, fCoeff] = viewport.transform;
+          const px1 = a * b.x + cCoeff * (b.y - b.height * 0.25) + eCoeff;
+          const py1 = bCoeff * b.x + dCoeff * (b.y - b.height * 0.25) + fCoeff;
+          const px2 = a * (b.x + b.width) + cCoeff * (b.y + b.height * 0.95) + eCoeff;
+          const py2 = bCoeff * (b.x + b.width) + dCoeff * (b.y + b.height * 0.95) + fCoeff;
+          const left = Math.min(px1, px2);
+          const top = Math.min(py1, py2);
+          const boxW = Math.max(14, Math.abs(px2 - px1));
+          const boxH = Math.max(10, Math.abs(py2 - py1));
 
-        const displayStr = opts.bilingual ? `${clean} / ${translated}` : translated;
-        drawFittedTextInBox(
-          ctx,
-          displayStr,
-          left,
-          top,
-          opts.bilingual ? Math.min(canvas.width - left - 8, boxW * 1.35) : boxW,
-          boxH,
-          b.fontSize * renderScale,
-          opts.targetRtl,
-          fg
-        );
+          const bg = sampleBackgroundColor(ctx, left, top, boxW, boxH, canvas.width, canvas.height);
+          const fg = getContrastingTextColor(bg);
+
+          ctx.fillStyle = bg;
+          ctx.fillRect(left - 2, top - 2, boxW + 4, boxH + 4);
+
+          const displayStr = opts.bilingual ? `${clean} / ${translated}` : translated;
+          drawFittedTextInBox(
+            ctx,
+            displayStr,
+            left,
+            top,
+            opts.bilingual ? Math.min(canvas.width - left - 8, boxW * 1.35) : boxW,
+            boxH,
+            b.fontSize * renderScale,
+            opts.targetRtl,
+            fg
+          );
+        }
       }
 
       if (p <= maxPreviewPages) {
@@ -511,9 +651,15 @@ export async function translateLocalPdf(
       page.cleanup();
     }
 
-    const warnings = [
-      "تم الحفاظ على تخطيط الصفحات والألوان عبر إعادة رسم النصوص المترجمة داخل الصفحات محلياً (النص داخل ملف PDF الناتج مصوّر وغير قابل للتحديد).",
-    ];
+    if (usedOcr) {
+      warnings.unshift(
+        "تم استخراج النص من هذا الملف المصوّر باستخدام OCR محلي دون إنترنت ثم ترجمته وإعادة رسمه داخل الصفحات."
+      );
+    } else {
+      warnings.push(
+        "تم الحفاظ على تخطيط الصفحات والألوان عبر إعادة رسم النصوص المترجمة داخل الصفحات محلياً (النص داخل ملف PDF الناتج مصوّر وغير قابل للتحديد)."
+      );
+    }
     if (numPages > maxPreviewPages) {
       transPreviewSections.push(
         `<div class="pdf-page"><p class="page-label">تم تضمين جميع الصفحات (${numPages}) في الملف المحفوظ. تعرض المعاينة أول ${maxPreviewPages} صفحات فقط لتوفير الذاكرة.</p></div>`

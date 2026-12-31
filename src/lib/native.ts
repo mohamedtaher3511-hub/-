@@ -4,6 +4,7 @@ import { Directory, Filesystem } from "@capacitor/filesystem";
 import { Share as CapShare } from "@capacitor/share";
 import { SplashScreen } from "@capacitor/splash-screen";
 import { StatusBar, Style } from "@capacitor/status-bar";
+import { getSavedThemeId, resolveThemeById } from "./themeStore";
 
 export function sanitizeOutputFilename(filename: string): string {
   const cleaned = filename
@@ -147,10 +148,11 @@ export async function shareTranslatedFile(
 
 export async function configureNativeChrome(): Promise<void> {
   if (!Capacitor.isNativePlatform()) return;
+  const theme = resolveThemeById(getSavedThemeId());
   try {
     await StatusBar.setOverlaysWebView({ overlay: false });
-    await StatusBar.setBackgroundColor({ color: "#F2F7F3" });
-    await StatusBar.setStyle({ style: Style.Dark });
+    await StatusBar.setBackgroundColor({ color: theme.canvas });
+    await StatusBar.setStyle({ style: theme.isDark ? Style.Dark : Style.Light });
   } catch {
     // Ignore on unsupported webviews
   }

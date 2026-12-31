@@ -65,10 +65,39 @@ import {
 } from "./lib/localDocTranslator.ts";
 import {
   buildLocalPdfOriginalPreviewHtml,
+  OcrModelMissingError,
   ScannedPdfError,
   translateLocalPdf,
 } from "./lib/localPdfTranslator.ts";
 import LanguageModelsView from "./components/LanguageModelsView.tsx";
+import BottomNav, { type AppTabKey } from "./components/BottomNav.tsx";
+import WordsTab from "./components/WordsTab.tsx";
+import LibraryTab from "./components/LibraryTab.tsx";
+import ScanTab from "./components/ScanTab.tsx";
+import SettingsTab, { type SettingsSection } from "./components/SettingsTab.tsx";
+import SupportTab from "./components/SupportTab.tsx";
+import { checkForAppUpdate, type UpdateCheckResult } from "./lib/appUpdater.ts";
+import {
+  applyThemeToDocument,
+  getSavedThemeId,
+  getSavedUiDirection,
+  getSavedUiLanguage,
+  resolveThemeById,
+  saveThemeId,
+  saveUiDirection,
+  saveUiLanguage,
+  type AppTheme,
+  type UiDirection,
+  type UiLanguage,
+} from "./lib/themeStore.ts";
+import {
+  applyFontSettingsToDocument,
+  loadFontSettings,
+  saveFontSettings,
+  type FontSettings,
+} from "./lib/fontStore.ts";
+import { addLibraryItem, type LibraryItem } from "./lib/libraryStore.ts";
+import { getEffectiveAppIconUrl } from "./lib/appIconStore.ts";
 
 type TranslationPhase = "idle" | "ready" | "translating" | "done";
 type ActiveStepKey = "upload" | "translate" | "download";
@@ -152,9 +181,39 @@ export default function App() {
   const nativePlatform = isNativeApp();
   const offlineNativeEngine = isOfflineEngineAvailable();
   const cloudConfigured = isCloudConfigured();
+  const [activeTab, setActiveTab] = useState<AppTabKey>("files");
+  const activeTabRef = useRef<AppTabKey>("files");
+  const [libraryRefresh, setLibraryRefresh] = useState(0);
+  const [modelsInitialSection, setModelsInitialSection] = useState<"translate" | "ocr">("translate");
+
+  const [activeTheme, setActiveTheme] = useState<AppTheme>(() =>
+    resolveThemeById(getSavedThemeId())
+  );
+  const [uiLang, setUiLang] = useState<UiLanguage>(() => getSavedUiLanguage());
+  const [uiDir, setUiDir] = useState<UiDirection>(() => getSavedUiDirection());
+  const [fontSettings, setFontSettings] = useState<FontSettings>(() => loadFontSettings());
+  const [appIconUrl, setAppIconUrl] = useState<string>(() => getEffectiveAppIconUrl());
+
+  useEffect(() => {
+    applyThemeToDocument(activeTheme, uiLang, uiDir);
+    saveThemeId(activeTheme.id);
+    saveUiLanguage(uiLang);
+    saveUiDirection(uiDir);
+  }, [activeTheme, uiLang, uiDir]);
+
+  useEffect(() => {
+    applyFontSettingsToDocument(fontSettings);
+    saveFontSettings(fontSettings);
+  }, [fontSettings]);
+
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
+
   const [showInstallGuide, setShowInstallGuide] = useState(false);
   const [showModelsManager, setShowModelsManager] = useState(false);
   const [missingModelWarning, setMissingModelWarning] = useState(false);
+  const [missingModelTarget, setMissingModelTarget] = useState<"translate" | "ocr">("translate");
   const [linkCopied, setLinkCopied] = useState(false);
   const [offlineDoc, setOfflineDoc] = useState<CachedTranslatedDoc | null>(null);
   const [queuedJob, setQueuedJob] = useState<QueuedTranslationJob | null>(null);
@@ -249,6 +308,11 @@ export default function App() {
   const [originalPreviewHtml, setOriginalPreviewHtml] = useState<string | null>(null);
   const [originalPreviewText, setOriginalPreviewText] = useState<string | null>(null);
   const [originalPreviewLoading, setOriginalPreviewLoading] = useState(false);
+
+  // Silent non-blocking APK update check state
+  const [settingsInitialSection, setSettingsInitialSection] = useState<SettingsSection>("root");
+  const [updateCheckResult, setUpdateCheckResult] = useState<UpdateCheckResult | null>(null);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
 
   // Transfer & smoothing refs
   const activeJobIdRef = useRef<string | null>(null);
@@ -358,6 +422,25 @@ export default function App() {
     downloadUrlRef.current = downloadUrl;
   }, [downloadUrl]);
 
+  // Quiet background update check when online (never blocks local offline features)
+  useEffect(() => {
+    if (!isOnline) return;
+    let active = true;
+    const timer = window.setTimeout(() => {
+      void checkForAppUpdate()
+        .then((res) => {
+          if (active && res.status === "update_available") {
+            setUpdateCheckResult(res);
+          }
+        })
+        .catch(() => {});
+    }, 2500);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [isOnline]);
+
   useEffect(() => {
     showInstallGuideRef.current = showInstallGuide;
   }, [showInstallGuide]);
@@ -385,6 +468,10 @@ export default function App() {
           setIsSwiping(false);
           setDragOffsetPx(0);
           setActivePage(0);
+          return true;
+        }
+        if (activeTabRef.current !== "files") {
+          setActiveTab("files");
           return true;
         }
         return false;
@@ -786,6 +873,7 @@ export default function App() {
                 targetLang,
                 targetRtl,
                 bilingual: useBilingual,
+                enableOcr: true,
                 translateBatch,
                 onProgress,
                 isCancelled: () => localCancelRef.current,
@@ -857,17 +945,38 @@ export default function App() {
         void saveTranslatedDocOffline(cachedPayload).then(() => {
           setOfflineDoc({ ...cachedPayload, id: "latest", savedAt: Date.now() });
         });
+        void addLibraryItem({
+          filename: savedInfo?.displayName || result.outputFilename,
+          kind: "translated",
+          mimeType: result.mimeType,
+          sizeBytes: blob.size,
+          sourceLang,
+          targetLang,
+          bilingual: useBilingual,
+          savedRelativePath: savedInfo?.relativePath,
+          savedUri: savedInfo?.uri,
+          previewHtml: result.previewHtml,
+          previewText: result.previewText,
+          blob,
+        }).then(() => setLibraryRefresh((n) => n + 1));
 
         setPreviewTab("translated");
         setActivePage(1);
       } catch (err: unknown) {
         activeOfflineJobIdRef.current = null;
         stopActiveTransfers();
-        if (err instanceof ScannedPdfError) {
+        if (err instanceof OcrModelMissingError) {
+          setMissingModelTarget("ocr");
+          setMissingModelWarning(true);
+          setErrorMessage(err.message);
+        } else if (err instanceof ScannedPdfError) {
+          setMissingModelTarget("ocr");
+          setMissingModelWarning(true);
           setErrorMessage(err.message);
         } else {
           const msg = err instanceof Error ? err.message : "فشلت الترجمة المحلية للمستند.";
           if (msg.includes("غير محمّل") || msg.includes("MODEL_NOT_DOWNLOADED")) {
+            setMissingModelTarget("translate");
             setMissingModelWarning(true);
           }
           setErrorMessage(msg);
@@ -1312,6 +1421,20 @@ export default function App() {
       void saveTranslatedDocOffline(cachedPayload).then(() => {
         setOfflineDoc({ ...cachedPayload, id: "latest", savedAt: Date.now() });
       });
+      void addLibraryItem({
+        filename: finalName,
+        kind: "translated",
+        mimeType: blob.type || "application/octet-stream",
+        sizeBytes: blob.size,
+        sourceLang,
+        targetLang,
+        bilingual: useBilingual,
+        previewHtml: previewHtmlStr,
+        previewText: previewTextStr,
+        blob,
+      })
+        .then(() => setLibraryRefresh((n) => n + 1))
+        .catch(() => {});
 
       // Auto-slide automatically to dedicated Preview Page on completion
       setPreviewTab("translated");
@@ -1496,27 +1619,68 @@ export default function App() {
     }
   };
 
+  const openLibraryPreview = useCallback(
+    (item: LibraryItem) => {
+      if (item.blob) {
+        revokeUrl(downloadUrl);
+        setDownloadUrl(URL.createObjectURL(item.blob));
+        setOutputBlob(item.blob);
+      }
+      setOutputFilename(item.filename);
+      setOutputSizeBytes(item.sizeBytes);
+      setVisualPreviewHtml(item.previewHtml ?? null);
+      setPreviewText(item.previewText ?? null);
+      if (item.savedUri) {
+        setSavedDownload({
+          uri: item.savedUri,
+          displayName: item.filename,
+          relativePath: item.savedRelativePath || `Downloads/ترجمة/${item.filename}`,
+          mimeType: item.mimeType,
+        });
+      }
+      setPhase("done");
+      setPreviewTab("translated");
+      setActiveTab("files");
+      setActivePage(1);
+    },
+    [downloadUrl, revokeUrl]
+  );
+
+  const resolvedAppDir = uiDir === "auto" ? (uiLang === "en" ? "ltr" : "rtl") : uiDir;
+
   return (
     <div
-      dir="rtl"
-      className="h-[100dvh] w-full overflow-hidden overscroll-x-none bg-[#F2F7F3] text-[#16241B] select-none"
+      dir={resolvedAppDir}
+      className="h-[100dvh] w-full overflow-hidden overscroll-x-none app-canvas select-none"
       onTouchStart={(e) => {
-        if (e.touches.length === 1) beginSwipe(e.touches[0].clientX, e.touches[0].clientY);
+        if (activeTab === "files" && e.touches.length === 1) {
+          beginSwipe(e.touches[0].clientX, e.touches[0].clientY);
+        }
       }}
       onTouchMove={(e) => {
-        if (e.touches.length === 1) moveSwipe(e.touches[0].clientX, e.touches[0].clientY);
+        if (activeTab === "files" && e.touches.length === 1) {
+          moveSwipe(e.touches[0].clientX, e.touches[0].clientY);
+        }
       }}
       onTouchEnd={(e) => {
-        if (e.changedTouches.length === 1) endSwipe(e.changedTouches[0].clientX);
+        if (activeTab === "files" && e.changedTouches.length === 1) {
+          endSwipe(e.changedTouches[0].clientX);
+        }
       }}
       onPointerDown={(e) => {
-        if (e.pointerType === "mouse" && e.button === 0) beginSwipe(e.clientX, e.clientY);
+        if (activeTab === "files" && e.pointerType === "mouse" && e.button === 0) {
+          beginSwipe(e.clientX, e.clientY);
+        }
       }}
       onPointerMove={(e) => {
-        if (e.pointerType === "mouse") moveSwipe(e.clientX, e.clientY);
+        if (activeTab === "files" && e.pointerType === "mouse") {
+          moveSwipe(e.clientX, e.clientY);
+        }
       }}
       onPointerUp={(e) => {
-        if (e.pointerType === "mouse") endSwipe(e.clientX);
+        if (activeTab === "files" && e.pointerType === "mouse") {
+          endSwipe(e.clientX);
+        }
       }}
       onPointerCancel={() => {
         swipeRef.current.tracking = false;
@@ -1525,15 +1689,78 @@ export default function App() {
         setDragOffsetPx(0);
       }}
     >
-      {/* 2-Page Full-Viewport Absolute Pager (immune to RTL overflow anchoring) */}
-      <div className="relative h-full w-full overflow-hidden">
+      {/* Non-Files Tabs (Words, Library, Scan, Settings, Support) */}
+      {activeTab !== "files" && (
+        <div className="h-full w-full overflow-y-auto safe-area-top pb-[76px]">
+          {activeTab === "words" && (
+            <WordsTab
+              sourceLang={sourceLang}
+              targetLang={targetLang}
+              onChangeSourceLang={setSourceLang}
+              onChangeTargetLang={setTargetLang}
+              onOpenModels={() => {
+                setModelsInitialSection("translate");
+                setShowModelsManager(true);
+              }}
+            />
+          )}
+          {activeTab === "library" && (
+            <LibraryTab
+              onPreviewItem={openLibraryPreview}
+              refreshSignal={libraryRefresh}
+            />
+          )}
+          {activeTab === "scan" && (
+            <ScanTab
+              targetLang={targetLang}
+              onOpenOcrModels={() => {
+                setModelsInitialSection("ocr");
+                setShowModelsManager(true);
+              }}
+              onLibraryChanged={() => setLibraryRefresh((n) => n + 1)}
+            />
+          )}
+          {activeTab === "settings" && (
+            <SettingsTab
+              activeTheme={activeTheme}
+              onSelectTheme={setActiveTheme}
+              uiLang={uiLang}
+              uiDir={uiDir}
+              onChangeUiLang={setUiLang}
+              onChangeUiDir={setUiDir}
+              sourceLang={sourceLang}
+              targetLang={targetLang}
+              onChangeSourceLang={setSourceLang}
+              onChangeTargetLang={setTargetLang}
+              fontSettings={fontSettings}
+              onChangeFontSettings={setFontSettings}
+              onChangeAppIcon={setAppIconUrl}
+              onOpenModels={() => {
+                setModelsInitialSection("translate");
+                setShowModelsManager(true);
+              }}
+              initialSection={settingsInitialSection}
+              updateCheckResult={updateCheckResult}
+              onUpdateCheckResult={setUpdateCheckResult}
+            />
+          )}
+          {activeTab === "support" && <SupportTab />}
+        </div>
+      )}
+
+      {/* Files Tab: 2-Page Full-Viewport Absolute Pager (Upload & Work <-> Dedicated Preview) */}
+      <div
+        className={`relative h-full w-full overflow-hidden ${
+          activeTab === "files" ? "block" : "hidden"
+        }`}
+      >
         {/* ================================================================
             PAGE 1 (Main Workspace — Always First): Upload, Bilingual Switch, Progress, Done
             ================================================================ */}
         <div
-          dir="rtl"
+          dir={resolvedAppDir}
           aria-hidden={activePage !== 0}
-          className={`absolute inset-0 overflow-y-auto flex flex-col items-center justify-center px-4 py-6 sm:px-6 safe-area-top safe-area-bottom ${
+          className={`absolute inset-0 overflow-y-auto flex flex-col items-center justify-center px-4 py-6 pb-[84px] sm:px-6 safe-area-top ${
             isSwiping ? "" : "transition-transform duration-300 ease-out"
           } ${activePage === 0 ? "pointer-events-auto" : "pointer-events-none"}`}
           style={{
@@ -1544,18 +1771,21 @@ export default function App() {
             {/* Compact Brand Header */}
             <header className="flex items-center justify-between gap-3 mb-5 px-1">
               <div className="flex items-center gap-3 min-w-0">
-                <div
-                  className="w-12 h-12 rounded-2xl bg-[#E8F3EC] text-[#2B7A56] flex items-center justify-center shrink-0"
-                  aria-hidden="true"
-                >
-                  <FileText className="w-6 h-6 stroke-[1.75]" />
+                <div className="w-12 h-12 rounded-full overflow-hidden border app-border shrink-0">
+                  <img
+                    src={appIconUrl}
+                    alt="مترجم المستندات"
+                    className="w-full h-full object-cover scale-[1.03]"
+                  />
                 </div>
                 <div className="min-w-0">
-                  <h1 className="text-[20px] sm:text-[22px] font-semibold tracking-tight text-[#16241B] truncate">
-                    ترجمة المستندات إلى العربية
+                  <h1 className="text-[20px] sm:text-[22px] font-semibold tracking-tight truncate">
+                    {uiLang === "en" ? "Document Translator Pro" : "مترجم المستندات برو"}
                   </h1>
-                  <p className="text-[12.5px] text-[#5F7366] truncate">
-                    بنفس التنسيق والألوان والرسومات تماماً
+                  <p className="text-[12.5px] app-muted truncate">
+                    {uiLang === "en"
+                      ? "Offline translation & OCR keeping your layout"
+                      : "ترجمة محلية وOCR مع الحفاظ على التنسيق"}
                   </p>
                 </div>
               </div>
@@ -1563,9 +1793,12 @@ export default function App() {
               <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
-                  onClick={() => setShowModelsManager(true)}
+                  onClick={() => {
+                    setModelsInitialSection("translate");
+                    setShowModelsManager(true);
+                  }}
                   aria-label="إدارة نماذج اللغات للعمل بدون إنترنت"
-                  className="min-h-[40px] px-3 rounded-xl bg-white border border-[#D6E4DA] hover:bg-[#E8F3EC] text-[#2B7A56] text-[13px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#2B7A56]"
+                  className="min-h-[40px] px-3 rounded-xl app-surface border app-border app-accent-text text-[13px] font-medium flex items-center gap-1.5 transition-opacity cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
                 >
                   <HardDrive className="w-4 h-4" aria-hidden="true" />
                   <span className="hidden sm:inline">النماذج</span>
@@ -1583,7 +1816,7 @@ export default function App() {
                       }
                     }}
                     aria-label="تثبيت التطبيق"
-                    className="min-h-[40px] px-3 rounded-xl bg-[#2B7A56] hover:bg-[#226345] text-white text-[13px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#2B7A56]"
+                    className="min-h-[40px] px-3 rounded-xl app-accent-btn text-[13px] font-medium flex items-center gap-1.5 transition-opacity cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
                   >
                     <Smartphone className="w-4 h-4" aria-hidden="true" />
                     <span>تثبيت</span>
@@ -1595,7 +1828,7 @@ export default function App() {
                     type="button"
                     onClick={() => setActivePage(1)}
                     aria-label="الانتقال إلى صفحة المعاينة"
-                    className="min-h-[40px] px-3 rounded-xl bg-white border border-[#D6E4DA] hover:bg-[#E8F3EC] text-[#2B7A56] text-[13px] font-medium flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#2B7A56]"
+                    className="min-h-[40px] px-3 rounded-xl app-surface border app-border app-accent-text text-[13px] font-medium flex items-center gap-1 transition-opacity cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
                   >
                     <Eye className="w-4 h-4" aria-hidden="true" />
                     <span>المعاينة</span>
@@ -1605,15 +1838,44 @@ export default function App() {
               </div>
             </header>
 
+            {/* Optional non-blocking Update Notification Banner */}
+            {updateCheckResult?.status === "update_available" &&
+              updateCheckResult.manifest &&
+              !updateBannerDismissed && (
+                <div className="mb-3 rounded-2xl border-2 border-[var(--accent-primary)] app-surface px-4 py-2.5 flex items-center justify-between gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSettingsInitialSection("updates");
+                      setActiveTab("settings");
+                    }}
+                    className="flex items-center gap-2 min-w-0 text-right cursor-pointer"
+                  >
+                    <Download className="w-4 h-4 app-accent-text shrink-0" />
+                    <span className="text-[12.5px] font-semibold truncate">
+                      يتوفر إصدار جديد: {updateCheckResult.manifest.versionName} — اضغط للتحديث
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="إخفاء إشعار التحديث"
+                    onClick={() => setUpdateBannerDismissed(true)}
+                    className="min-w-[30px] min-h-[30px] flex items-center justify-center rounded-lg app-muted cursor-pointer shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
             {/* Primary Card */}
             <section
               aria-label="مترجم المستندات"
-              className="w-full bg-white border border-[#D6E4DA] rounded-[24px] p-5 sm:p-6"
+              className="w-full app-surface border app-border rounded-[24px] p-5 sm:p-6"
             >
               {!offlineNativeEngine && apiConfigIssue && (
                 <div
                   role="alert"
-                  className="mb-4 rounded-2xl border border-[#F2D5D4] bg-[#FDF2F2] px-4 py-3 flex items-start gap-2 text-[12.5px] leading-relaxed text-[#9E3432]"
+                  className="mb-4 rounded-2xl border app-danger px-4 py-3 flex items-start gap-2 text-[12.5px] leading-relaxed"
                 >
                   <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
                   <span>{apiConfigIssue}</span>
@@ -1621,9 +1883,9 @@ export default function App() {
               )}
 
               {!isOnline && (
-                <div className="mb-4 rounded-2xl border border-[#DCE9DF] bg-[#F8FBF9] px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 text-[12.5px] text-[#5F7366]">
+                <div className="mb-4 rounded-2xl border app-border app-soft/50 px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 text-[12.5px] app-muted">
                   <span className="flex items-center gap-2 min-w-0">
-                    <WifiOff className="w-4 h-4 text-[#2B7A56] shrink-0" aria-hidden="true" />
+                    <WifiOff className="w-4 h-4 app-accent-text shrink-0" aria-hidden="true" />
                     <span>
                       {offlineNativeEngine
                         ? "Offline — اختيار الملفات والترجمة المحلية والحفظ تعمل عبر النماذج المحمّلة"
@@ -1634,7 +1896,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={handleOpenOfflineDoc}
-                      className="text-[12.5px] font-semibold text-[#2B7A56] hover:underline cursor-pointer whitespace-nowrap shrink-0"
+                      className="text-[12.5px] font-semibold app-accent-text hover:underline cursor-pointer whitespace-nowrap shrink-0"
                     >
                       فتح آخر مستند محفوظ
                     </button>
@@ -1643,14 +1905,14 @@ export default function App() {
               )}
 
               {queuedJob && (
-                <div className="mb-4 rounded-2xl border border-[#C7DBCD] bg-[#E8F3EC]/70 px-4 py-3 flex items-center justify-between gap-3">
+                <div className="mb-4 rounded-2xl border app-border app-soft px-4 py-3 flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <Clock className="w-4 h-4 text-[#2B7A56] shrink-0" aria-hidden="true" />
-                    <div className="min-w-0 text-right">
-                      <p className="text-[13px] font-semibold text-[#16241B] truncate">
+                    <Clock className="w-4 h-4 app-accent-text shrink-0" aria-hidden="true" />
+                    <div className="min-w-0">
+                      <p className="text-[13px] font-semibold truncate">
                         {queuedJob.file.name}
                       </p>
-                      <p className="text-[11.5px] text-[#5F7366]">
+                      <p className="text-[11.5px] app-muted">
                         في قائمة الانتظار — سيبدأ الرفع والترجمة فور عودة الإنترنت
                       </p>
                     </div>
@@ -1659,7 +1921,7 @@ export default function App() {
                     type="button"
                     onClick={() => void handleCancelQueuedJob()}
                     aria-label="إلغاء الملف المنتظر"
-                    className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-xl text-[#5F7366] hover:text-[#9E3432] hover:bg-white/70 transition-colors cursor-pointer shrink-0"
+                    className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-xl app-muted hover:text-[var(--danger-text)] hover:opacity-80 transition-colors cursor-pointer shrink-0"
                   >
                     <X className="w-4 h-4" />
                   </button>
@@ -1694,34 +1956,34 @@ export default function App() {
                     setIsDraggingFile(false);
                     acceptFile(e.dataTransfer.files?.[0]);
                   }}
-                  className={`w-full min-h-[154px] rounded-2xl border-[1.5px] border-dashed px-5 py-6 flex flex-col items-center justify-center gap-2 text-center cursor-pointer transition-all duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2B7A56] ${
+                  className={`w-full min-h-[154px] rounded-2xl border-[1.5px] border-dashed px-5 py-6 flex flex-col items-center justify-center gap-2 text-center cursor-pointer transition-all duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] ${
                     isHoldActive
-                      ? "scale-[0.985] border-[#2B7A56] bg-[#E8F3EC]"
+                      ? "scale-[0.985] border-[var(--accent-primary)] app-soft"
                       : isDraggingFile
-                        ? "border-[#2B7A56] bg-[#E8F3EC]"
-                        : "border-[#C7DBCD] bg-[#F8FBF9] hover:border-[#2B7A56] hover:bg-[#E8F3EC]/60"
+                        ? "border-[var(--accent-primary)] app-soft"
+                        : "app-border app-canvas/60 hover:border-[var(--accent-primary)] hover:bg-[var(--bg-soft)]"
                   }`}
                 >
-                  <Upload className="w-7 h-7 text-[#2B7A56] stroke-[1.75]" aria-hidden="true" />
-                  <span className="text-[15px] font-medium text-[#16241B]">
+                  <Upload className="w-7 h-7 app-accent-text stroke-[1.75]" aria-hidden="true" />
+                  <span className="text-[15px] font-medium">
                     اختر مستنداً أو اسحبه هنا
                   </span>
-                  <span className="text-[12.5px] text-[#5F7366]">
-                    PDF · Word · PowerPoint · Excel · HTML · TXT
+                  <span className="text-[12.5px] app-muted">
+                    PDF (نصي أو مصوّر OCR) · Word · PowerPoint · Excel · HTML · TXT
                   </span>
                 </button>
               )}
 
               {/* Selected File Chip (when ready) */}
               {phase === "ready" && selectedFile && (
-                <div className="mt-4 flex items-center justify-between gap-3 bg-[#E8F3EC] rounded-2xl px-4 py-2.5">
+                <div className="mt-4 flex items-center justify-between gap-3 app-soft border app-border rounded-2xl px-4 py-2.5">
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <FileText className="w-5 h-5 text-[#2B7A56] shrink-0" aria-hidden="true" />
-                    <div className="min-w-0 text-right">
-                      <p className="text-[14px] font-medium text-[#16241B] truncate">
+                    <FileText className="w-5 h-5 app-accent-text shrink-0" aria-hidden="true" />
+                    <div className="min-w-0">
+                      <p className="text-[14px] font-medium truncate">
                         {selectedFile.name}
                       </p>
-                      <p className="text-[12px] text-[#5F7366] tabular-nums">
+                      <p className="text-[12px] app-muted tabular-nums">
                         {formatFileSize(selectedFile.size)}
                       </p>
                     </div>
@@ -1736,7 +1998,7 @@ export default function App() {
                           setActivePage(1);
                         }}
                         aria-label="معاينة الملف"
-                        className="min-h-[40px] px-2.5 rounded-xl text-[13px] font-medium text-[#2B7A56] hover:bg-white/70 flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#2B7A56]"
+                        className="min-h-[40px] px-2.5 rounded-xl text-[13px] font-medium app-accent-text hover:bg-[var(--bg-surface)]/70 flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
                       >
                         <Eye className="w-4 h-4" />
                         <span>معاينة</span>
@@ -1746,7 +2008,7 @@ export default function App() {
                       type="button"
                       onClick={handleReset}
                       aria-label="إزالة الملف"
-                      className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-[#5F7366] hover:text-[#16241B] hover:bg-white/70 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[#2B7A56]"
+                      className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl app-muted hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)]/70 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
                     >
                       <X className="w-4 h-4" />
                     </button>
@@ -1756,12 +2018,12 @@ export default function App() {
 
               {/* Language Pair Selector (Idle + Ready) */}
               {(phase === "idle" || phase === "ready") && (
-                <div className="mt-3.5 flex items-center gap-2 rounded-2xl border border-[#E2EDE5] bg-[#FAFDFB] px-3 py-2.5">
+                <div className="mt-3.5 flex items-center gap-2 rounded-2xl border app-border app-soft/40 px-3 py-2.5">
                   <select
                     aria-label="لغة المستند الأصلية"
                     value={sourceLang}
                     onChange={(e) => setSourceLang(e.target.value)}
-                    className="flex-1 min-w-0 h-9 rounded-xl border border-[#D6E4DA] bg-white px-2.5 text-[13px] font-medium text-[#16241B] focus:outline-2 focus:outline-[#2B7A56]"
+                    className="flex-1 min-w-0 h-9 rounded-xl border app-border app-surface px-2.5 text-[13px] font-medium focus:outline-2 focus:outline-[var(--accent-primary)]"
                   >
                     {SUPPORTED_LANGUAGES.map((lang) => (
                       <option key={`src-${lang.code}`} value={lang.code}>
@@ -1778,7 +2040,7 @@ export default function App() {
                       setSourceLang(targetLang);
                       setTargetLang(prevSrc);
                     }}
-                    className="h-9 w-9 rounded-xl border border-[#D6E4DA] bg-white hover:bg-[#E8F3EC] text-[#2B7A56] flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+                    className="h-9 w-9 rounded-xl border app-border app-surface hover:bg-[var(--bg-soft)] app-accent-text flex items-center justify-center shrink-0 transition-colors cursor-pointer"
                   >
                     <ArrowLeftRight className="w-4 h-4" aria-hidden="true" />
                   </button>
@@ -1787,7 +2049,7 @@ export default function App() {
                     aria-label="لغة الترجمة المستهدفة"
                     value={targetLang}
                     onChange={(e) => setTargetLang(e.target.value)}
-                    className="flex-1 min-w-0 h-9 rounded-xl border border-[#D6E4DA] bg-white px-2.5 text-[13px] font-medium text-[#16241B] focus:outline-2 focus:outline-[#2B7A56]"
+                    className="flex-1 min-w-0 h-9 rounded-xl border app-border app-surface px-2.5 text-[13px] font-medium focus:outline-2 focus:outline-[var(--accent-primary)]"
                   >
                     {SUPPORTED_LANGUAGES.map((lang) => (
                       <option key={`tgt-${lang.code}`} value={lang.code}>
@@ -1800,15 +2062,15 @@ export default function App() {
 
               {/* Always-Visible Persistent "ثنائي اللغة" Switch (Idle + Ready) */}
               {(phase === "idle" || phase === "ready") && (
-                <div className="mt-3 flex items-center justify-between gap-3 rounded-2xl border border-[#E2EDE5] bg-[#FAFDFB] px-4 py-3">
-                  <div className="text-right min-w-0">
+                <div className="mt-3 flex items-center justify-between gap-3 rounded-2xl border app-border app-soft/40 px-4 py-3">
+                  <div className="min-w-0">
                     <span
                       id="bilingual-label"
-                      className="block text-[14px] font-medium text-[#16241B]"
+                      className="block text-[14px] font-medium"
                     >
                       ثنائي اللغة
                     </span>
-                    <span className="block text-[12px] text-[#5F7366]">
+                    <span className="block text-[12px] app-muted">
                       النص الأصلي بجانب الترجمة ({getLanguageInfo(targetLang).nameAr})
                     </span>
                   </div>
@@ -1818,13 +2080,17 @@ export default function App() {
                     aria-checked={bilingual}
                     aria-labelledby="bilingual-label"
                     onClick={() => setBilingual((v) => !v)}
-                    className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full p-0.5 transition-colors duration-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2B7A56] ${
-                      bilingual ? "bg-[#2B7A56]" : "bg-[#C7DBCD]"
+                    className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full p-0.5 transition-colors duration-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] ${
+                      bilingual ? "bg-[var(--accent-primary)]" : "bg-[var(--border-hairline)]"
                     }`}
                   >
                     <span
                       className={`inline-block h-6 w-6 rounded-full bg-white shadow-sm transition-transform duration-200 ${
-                        bilingual ? "-translate-x-5" : "translate-x-0"
+                        bilingual
+                          ? resolvedAppDir === "rtl"
+                            ? "-translate-x-5"
+                            : "translate-x-5"
+                          : "translate-x-0"
                       }`}
                     />
                   </button>
@@ -1836,7 +2102,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={handleTranslate}
-                  className="mt-3.5 w-full min-h-[48px] px-6 py-3 rounded-2xl bg-[#2B7A56] hover:bg-[#226345] active:scale-[0.99] text-white text-[15px] font-semibold flex items-center justify-center gap-2.5 transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2B7A56]"
+                  className="mt-3.5 w-full min-h-[48px] px-6 py-3 rounded-2xl app-accent-btn active:scale-[0.99] text-[15px] font-semibold flex items-center justify-center gap-2.5 transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)]"
                 >
                   {offlineNativeEngine ? (
                     <>
@@ -1860,14 +2126,14 @@ export default function App() {
               {/* Translating State: Overall Progress + Active-Stage-Only Progress (No Step Log) */}
               {phase === "translating" && selectedFile && (
                 <div className="space-y-4">
-                  <div className="flex items-center justify-between gap-3 pb-3.5 border-b border-[#E6EFE9]">
+                  <div className="flex items-center justify-between gap-3 pb-3.5 border-b app-border">
                     <div className="flex items-center gap-2.5 min-w-0">
-                      <FileText className="w-5 h-5 text-[#2B7A56] shrink-0" aria-hidden="true" />
-                      <span className="text-[14px] font-medium text-[#16241B] truncate">
+                      <FileText className="w-5 h-5 app-accent-text shrink-0" aria-hidden="true" />
+                      <span className="text-[14px] font-medium truncate">
                         {selectedFile.name}
                       </span>
                     </div>
-                    <span className="text-[12.5px] text-[#5F7366] whitespace-nowrap shrink-0 tabular-nums">
+                    <span className="text-[12.5px] app-muted whitespace-nowrap shrink-0 tabular-nums">
                       {formatFileSize(selectedFile.size)}
                     </span>
                   </div>
@@ -1875,8 +2141,8 @@ export default function App() {
                   {/* Overall Progress Bar */}
                   <div className="space-y-2">
                     <div className="flex items-center justify-between gap-2 text-[14px]">
-                      <span className="font-semibold text-[#16241B]">التقدم الكلي</span>
-                      <span className="text-[13px] text-[#2B7A56] font-semibold tabular-nums">
+                      <span className="font-semibold">التقدم الكلي</span>
+                      <span className="text-[13px] app-accent-text font-semibold tabular-nums">
                         {overallDisplayPercent}% ·{" "}
                         {overallEta !== null
                           ? formatRemainingTime(overallEta, "")
@@ -1889,10 +2155,10 @@ export default function App() {
                       aria-valuemin={0}
                       aria-valuemax={100}
                       aria-valuenow={overallDisplayPercent}
-                      className="w-full h-2.5 rounded-full bg-[#E8F3EC] overflow-hidden"
+                      className="w-full h-2.5 rounded-full app-soft overflow-hidden"
                     >
                       <div
-                        className="h-full rounded-full bg-[#2B7A56]"
+                        className="h-full rounded-full bg-[var(--accent-primary)]"
                         style={{ width: `${overallDisplayPercent}%` }}
                       />
                     </div>
@@ -1900,13 +2166,13 @@ export default function App() {
 
                   {/* Active-Stage-Only Bar */}
                   {activeStep === "upload" && (
-                    <div className="rounded-2xl bg-[#F8FBF9] border border-[#E6EFE9] p-3.5 space-y-2">
+                    <div className="rounded-2xl app-canvas/70 border app-border p-3.5 space-y-2">
                       <div className="flex items-center justify-between gap-2 text-[13px]">
-                        <span className="flex items-center gap-2 font-medium text-[#16241B]">
-                          <Upload className="w-4 h-4 text-[#2B7A56]" aria-hidden="true" />
+                        <span className="flex items-center gap-2 font-medium">
+                          <Upload className="w-4 h-4 app-accent-text" aria-hidden="true" />
                           <span>رفع المستند</span>
                         </span>
-                        <span className="text-[12px] text-[#5F7366] tabular-nums">
+                        <span className="text-[12px] app-muted tabular-nums">
                           {formatFileSize(uploadedBytes)} / {formatFileSize(selectedFile.size)} ·{" "}
                           {formatRemainingTime(uploadEta, `${uploadPercent}%`)}
                         </span>
@@ -1917,10 +2183,10 @@ export default function App() {
                         aria-valuemin={0}
                         aria-valuemax={100}
                         aria-valuenow={uploadPercent}
-                        className="w-full h-1.5 rounded-full bg-[#E2EDE5] overflow-hidden"
+                        className="w-full h-1.5 rounded-full app-soft overflow-hidden"
                       >
                         <div
-                          className="h-full rounded-full bg-[#2B7A56] transition-[width] duration-150 ease-out"
+                          className="h-full rounded-full bg-[var(--accent-primary)] transition-[width] duration-150 ease-out"
                           style={{ width: `${uploadPercent}%` }}
                         />
                       </div>
@@ -1928,16 +2194,16 @@ export default function App() {
                   )}
 
                   {activeStep === "translate" && (
-                    <div className="rounded-2xl bg-[#F8FBF9] border border-[#E6EFE9] p-3.5 space-y-2">
+                    <div className="rounded-2xl app-canvas/70 border app-border p-3.5 space-y-2">
                       <div className="flex items-center justify-between gap-2 text-[13px]">
-                        <span className="flex items-center gap-2 font-medium text-[#16241B] min-w-0">
+                        <span className="flex items-center gap-2 font-medium min-w-0">
                           <Loader2
-                            className="w-4 h-4 text-[#2B7A56] animate-spin shrink-0"
+                            className="w-4 h-4 app-accent-text animate-spin shrink-0"
                             aria-hidden="true"
                           />
                           <span className="truncate">{translateStageText}</span>
                         </span>
-                        <span className="text-[12px] text-[#5F7366] tabular-nums shrink-0">
+                        <span className="text-[12px] app-muted tabular-nums shrink-0">
                           {translatePercent}%
                           {translateEta !== null
                             ? ` · ${formatRemainingTime(translateEta, "")}`
@@ -1950,10 +2216,10 @@ export default function App() {
                         aria-valuemin={0}
                         aria-valuemax={100}
                         aria-valuenow={translatePercent}
-                        className="w-full h-1.5 rounded-full bg-[#E2EDE5] overflow-hidden"
+                        className="w-full h-1.5 rounded-full app-soft overflow-hidden"
                       >
                         <div
-                          className="h-full rounded-full bg-[#2B7A56]"
+                          className="h-full rounded-full bg-[var(--accent-primary)]"
                           style={{ width: `${translatePercent}%` }}
                         />
                       </div>
@@ -1961,13 +2227,13 @@ export default function App() {
                   )}
 
                   {activeStep === "download" && (
-                    <div className="rounded-2xl bg-[#F8FBF9] border border-[#E6EFE9] p-3.5 space-y-2">
+                    <div className="rounded-2xl app-canvas/70 border app-border p-3.5 space-y-2">
                       <div className="flex items-center justify-between gap-2 text-[13px]">
-                        <span className="flex items-center gap-2 font-medium text-[#16241B]">
-                          <Download className="w-4 h-4 text-[#2B7A56]" aria-hidden="true" />
+                        <span className="flex items-center gap-2 font-medium">
+                          <Download className="w-4 h-4 app-accent-text" aria-hidden="true" />
                           <span>تنزيل المستند المترجم</span>
                         </span>
-                        <span className="text-[12px] text-[#5F7366] tabular-nums">
+                        <span className="text-[12px] app-muted tabular-nums">
                           {downloadTotalBytes
                             ? `${formatFileSize(downloadedBytes)} / ${formatFileSize(downloadTotalBytes)}`
                             : `${downloadPercent}%`}
@@ -1982,10 +2248,10 @@ export default function App() {
                         aria-valuemin={0}
                         aria-valuemax={100}
                         aria-valuenow={downloadPercent}
-                        className="w-full h-1.5 rounded-full bg-[#E2EDE5] overflow-hidden"
+                        className="w-full h-1.5 rounded-full app-soft overflow-hidden"
                       >
                         <div
-                          className="h-full rounded-full bg-[#2B7A56] transition-[width] duration-150 ease-out"
+                          className="h-full rounded-full bg-[var(--accent-primary)] transition-[width] duration-150 ease-out"
                           style={{ width: `${downloadPercent}%` }}
                         />
                       </div>
@@ -1996,7 +2262,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={handleReset}
-                      className="min-h-[40px] px-4 py-1.5 text-[13px] font-medium text-[#5F7366] hover:text-[#9E3432] flex items-center gap-1.5 transition-colors cursor-pointer rounded-xl focus-visible:outline-2 focus-visible:outline-[#2B7A56]"
+                      className="min-h-[40px] px-4 py-1.5 text-[13px] font-medium app-muted hover:text-[var(--danger-text)] flex items-center gap-1.5 transition-colors cursor-pointer rounded-xl focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
                     >
                       <X className="w-4 h-4" aria-hidden="true" />
                       <span>إلغاء</span>
@@ -2009,15 +2275,15 @@ export default function App() {
               {phase === "done" && downloadUrl && (
                 <div className="py-2 flex flex-col items-center text-center">
                   <div
-                    className="w-12 h-12 rounded-full bg-[#E8F3EC] text-[#2B7A56] flex items-center justify-center mb-2.5"
+                    className="w-12 h-12 rounded-full app-soft app-accent-text flex items-center justify-center mb-2.5"
                     aria-hidden="true"
                   >
                     <Check className="w-6 h-6 stroke-[2.25]" />
                   </div>
-                  <p className="text-[16px] font-semibold text-[#16241B]">
+                  <p className="text-[16px] font-semibold">
                     تمت الترجمة بنجاح
                   </p>
-                  <p className="mt-1 text-[13px] text-[#5F7366] max-w-full truncate tabular-nums">
+                  <p className="mt-1 text-[13px] app-muted max-w-full truncate tabular-nums">
                     {outputFilename}
                     {outputSizeBytes !== null ? ` · ${formatFileSize(outputSizeBytes)}` : ""}
                     {overallElapsed > 0 ? ` · ${formatSeconds(overallElapsed)}` : ""}
@@ -2028,7 +2294,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => void handleOpenSavedOutput()}
-                        className="w-full min-h-[48px] px-5 py-3 rounded-2xl bg-[#2B7A56] hover:bg-[#226345] active:scale-[0.99] text-white text-[15px] font-semibold flex items-center justify-center gap-2 transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2B7A56]"
+                        className="w-full min-h-[48px] px-5 py-3 rounded-2xl app-accent-btn active:scale-[0.99] text-[15px] font-semibold flex items-center justify-center gap-2 transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)]"
                       >
                         <ExternalLink className="w-5 h-5" aria-hidden="true" />
                         <span>فتح الملف</span>
@@ -2037,7 +2303,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => void handleSaveOutput()}
-                        className="w-full min-h-[48px] px-5 py-3 rounded-2xl bg-[#2B7A56] hover:bg-[#226345] active:scale-[0.99] text-white text-[15px] font-semibold flex items-center justify-center gap-2 transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2B7A56]"
+                        className="w-full min-h-[48px] px-5 py-3 rounded-2xl app-accent-btn active:scale-[0.99] text-[15px] font-semibold flex items-center justify-center gap-2 transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)]"
                       >
                         <Download className="w-5 h-5" aria-hidden="true" />
                         <span>{nativePlatform ? "حفظ المستند" : "تحميل المستند"}</span>
@@ -2050,7 +2316,7 @@ export default function App() {
                         setPreviewTab("translated");
                         setActivePage(1);
                       }}
-                      className="w-full sm:w-auto min-h-[48px] px-5 py-3 rounded-2xl bg-[#E8F3EC] hover:bg-[#DCECE2] text-[#2B7A56] text-[15px] font-semibold flex items-center justify-center gap-2 transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2B7A56]"
+                      className="w-full sm:w-auto min-h-[48px] px-5 py-3 rounded-2xl app-soft border app-border app-accent-text text-[15px] font-semibold flex items-center justify-center gap-2 transition-opacity hover:opacity-90 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)]"
                     >
                       <Eye className="w-5 h-5" aria-hidden="true" />
                       <span>معاينة</span>
@@ -2060,7 +2326,7 @@ export default function App() {
                       type="button"
                       onClick={() => void handleShareOutput()}
                       aria-label="مشاركة المستند المترجم"
-                      className="w-full sm:w-auto min-h-[48px] px-4 py-3 rounded-2xl bg-white border border-[#D6E4DA] hover:bg-[#F8FBF9] text-[#2B7A56] text-[15px] font-semibold flex items-center justify-center gap-2 transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2B7A56]"
+                      className="w-full sm:w-auto min-h-[48px] px-4 py-3 rounded-2xl app-surface border app-border hover:bg-[var(--bg-soft)] app-accent-text text-[15px] font-semibold flex items-center justify-center gap-2 transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)]"
                     >
                       <Share2 className="w-5 h-5" aria-hidden="true" />
                       <span className="sm:hidden">مشاركة</span>
@@ -2070,7 +2336,7 @@ export default function App() {
                   {savedDownload && (
                     <p
                       role="status"
-                      className="mt-3 text-[12.5px] font-medium text-[#2B7A56] break-all"
+                      className="mt-3 text-[12.5px] font-medium app-accent-text break-all"
                     >
                       تم الحفظ في: {savedDownload.relativePath}
                     </p>
@@ -2079,14 +2345,14 @@ export default function App() {
                   {!savedDownload && saveFeedback && (
                     <p
                       role="status"
-                      className="mt-3 text-[12.5px] font-medium text-[#2B7A56]"
+                      className="mt-3 text-[12.5px] font-medium app-accent-text"
                     >
                       {saveFeedback}
                     </p>
                   )}
 
                   {translationWarnings.length > 0 && (
-                    <div className="mt-3 w-full rounded-xl border border-[#DCE9DF] bg-[#F8FBF9] px-3.5 py-2.5 text-right text-[12px] leading-relaxed text-[#5F7366] space-y-1">
+                    <div className="mt-3 w-full rounded-xl border app-border app-canvas/70 px-3.5 py-2.5 text-right text-[12px] leading-relaxed app-muted space-y-1">
                       {translationWarnings.map((w, i) => (
                         <p key={i}>{w}</p>
                       ))}
@@ -2096,7 +2362,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={handleReset}
-                    className="mt-3.5 min-h-[40px] px-4 py-1.5 text-[13px] font-medium text-[#5F7366] hover:text-[#2B7A56] flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#2B7A56] rounded-xl"
+                    className="mt-3.5 min-h-[40px] px-4 py-1.5 text-[13px] font-medium app-muted hover:text-[var(--accent-primary)] flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] rounded-xl"
                   >
                     <RotateCcw className="w-4 h-4" aria-hidden="true" />
                     <span>ترجمة مستند آخر</span>
@@ -2108,7 +2374,7 @@ export default function App() {
               {errorMessage && (
                 <div
                   role="alert"
-                  className="mt-4 flex flex-col items-center justify-center gap-2 text-[13px] text-[#9E3432] bg-[#FDF2F2] border border-[#F2D5D4] rounded-xl px-4 py-3 text-center"
+                  className="mt-4 flex flex-col items-center justify-center gap-2 text-[13px] app-danger border rounded-xl px-4 py-3 text-center"
                 >
                   <div className="flex items-start justify-center gap-2">
                     <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
@@ -2117,11 +2383,16 @@ export default function App() {
                   {missingModelWarning && (
                     <button
                       type="button"
-                      onClick={() => setShowModelsManager(true)}
-                      className="mt-1 min-h-[36px] px-4 rounded-xl bg-[#2B7A56] hover:bg-[#226345] text-white text-[12.5px] font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
+                      onClick={() => {
+                        setModelsInitialSection(missingModelTarget);
+                        setShowModelsManager(true);
+                      }}
+                      className="mt-1 min-h-[38px] px-4 rounded-xl app-accent-btn text-[12.5px] font-semibold flex items-center gap-1.5 cursor-pointer transition-opacity"
                     >
                       <HardDrive className="w-4 h-4" aria-hidden="true" />
-                      <span>فتح نماذج اللغات</span>
+                      <span>
+                        {missingModelTarget === "ocr" ? "فتح نماذج OCR" : "فتح نماذج اللغات"}
+                      </span>
                     </button>
                   )}
                 </div>
@@ -2134,9 +2405,9 @@ export default function App() {
             PAGE 2 (Dedicated Standalone Preview Page): Ultra-slim top tabs + full-screen viewport
             ================================================================ */}
         <div
-          dir="rtl"
+          dir={resolvedAppDir}
           aria-hidden={activePage !== 1}
-          className={`absolute inset-0 flex flex-col bg-white ${
+          className={`absolute inset-0 flex flex-col app-surface ${
             isSwiping ? "" : "transition-transform duration-300 ease-out"
           } ${activePage === 1 ? "pointer-events-auto" : "pointer-events-none"}`}
           style={{
@@ -2144,7 +2415,7 @@ export default function App() {
           }}
         >
           {/* Ultra-slim Top Tab Bar (barely takes any vertical screen space) */}
-          <div className="safe-area-top bg-[#F2F7F3] border-b border-[#DCE9DF] shrink-0">
+          <div className="safe-area-top app-canvas border-b app-border shrink-0">
           <div className="h-9 min-h-[36px] px-2 flex items-center justify-between gap-2">
             <button
               type="button"
@@ -2156,7 +2427,7 @@ export default function App() {
                 setActivePage(0);
               }}
               aria-label="العودة إلى الرفع"
-              className="h-7 px-2 rounded-md text-[12px] font-medium text-[#5F7366] hover:text-[#16241B] hover:bg-[#E4EFE7] flex items-center gap-0.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#2B7A56]"
+              className="h-7 px-2 rounded-md text-[12px] font-medium app-muted hover:text-[var(--text-primary)] hover:bg-[var(--bg-soft)] flex items-center gap-0.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
             >
               <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
               <span>رجوع</span>
@@ -2165,7 +2436,7 @@ export default function App() {
             <div
               role="tablist"
               aria-label="تبديل المعاينة"
-              className="inline-flex items-center rounded-md bg-[#E4EFE7] p-0.5"
+              className="inline-flex items-center rounded-md app-soft border app-border p-0.5"
             >
               <button
                 type="button"
@@ -2174,8 +2445,8 @@ export default function App() {
                 onClick={() => setPreviewTab("original")}
                 className={`h-6 px-3 rounded-[5px] text-[11.5px] leading-none font-medium transition-colors cursor-pointer whitespace-nowrap ${
                   previewTab === "original"
-                    ? "bg-[#2B7A56] text-white"
-                    : "text-[#5F7366] hover:text-[#16241B]"
+                    ? "app-accent-btn"
+                    : "app-muted hover:text-[var(--text-primary)]"
                 }`}
               >
                 الأصلي
@@ -2188,10 +2459,10 @@ export default function App() {
                 onClick={() => setPreviewTab("translated")}
                 className={`h-6 px-3 rounded-[5px] text-[11.5px] leading-none font-medium transition-colors whitespace-nowrap ${
                   !hasTranslatedPreview
-                    ? "text-[#9AB0A2] cursor-not-allowed"
+                    ? "app-muted opacity-40 cursor-not-allowed"
                     : previewTab === "translated"
-                      ? "bg-[#2B7A56] text-white cursor-pointer"
-                      : "text-[#5F7366] hover:text-[#16241B] cursor-pointer"
+                      ? "app-accent-btn cursor-pointer"
+                      : "app-muted hover:text-[var(--text-primary)] cursor-pointer"
                 }`}
               >
                 المترجم
@@ -2204,14 +2475,14 @@ export default function App() {
                   type="button"
                   onClick={() => void handleShareOutput()}
                   aria-label="مشاركة المستند"
-                  className="h-7 w-7 rounded-md bg-white border border-[#DCE9DF] hover:bg-[#E8F3EC] text-[#2B7A56] flex items-center justify-center transition-colors cursor-pointer shrink-0 focus-visible:outline-2 focus-visible:outline-[#2B7A56]"
+                  className="h-7 w-7 rounded-md app-surface border app-border hover:bg-[var(--bg-soft)] app-accent-text flex items-center justify-center transition-colors cursor-pointer shrink-0 focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
                 >
                   <Share2 className="w-3.5 h-3.5" aria-hidden="true" />
                 </button>
                 <button
                   type="button"
                   onClick={() => void handleSaveOutput()}
-                  className="h-7 px-2.5 rounded-md bg-[#E8F3EC] hover:bg-[#DCECE2] text-[#2B7A56] text-[12px] font-semibold flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#2B7A56]"
+                  className="h-7 px-2.5 rounded-md app-soft border app-border app-accent-text text-[12px] font-semibold flex items-center gap-1 transition-opacity hover:opacity-90 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
                 >
                   <Download className="w-3.5 h-3.5" aria-hidden="true" />
                   <span>{nativePlatform ? "حفظ" : "تحميل"}</span>
@@ -2224,7 +2495,7 @@ export default function App() {
           </div>
 
           {/* Full-screen Document Preview Area */}
-          <div className="relative flex-1 min-h-0 w-full bg-white safe-area-bottom">
+          <div className="relative flex-1 min-h-0 w-full app-canvas safe-area-bottom">
             {/* Invisible right-edge swipe strip so users can swipe back smoothly even over iframes */}
             <div
               aria-hidden="true"
@@ -2233,14 +2504,14 @@ export default function App() {
 
             {previewTab === "original" ? (
               originalPreviewLoading ? (
-                <div className="h-full w-full bg-[#F8FBF9] flex flex-col items-center justify-center gap-2 text-[#5F7366]">
-                  <Loader2 className="w-6 h-6 text-[#2B7A56] animate-spin" />
+                <div className="h-full w-full app-canvas flex flex-col items-center justify-center gap-2 app-muted">
+                  <Loader2 className="w-6 h-6 app-accent-text animate-spin" />
                   <span className="text-[13px]">جاري تجهيز المعاينة...</span>
                 </div>
               ) : originalPreviewText !== null ? (
                 <pre
                   dir="auto"
-                  className="w-full h-full overflow-auto bg-[#F8FBF9] p-4 sm:p-6 text-[14px] leading-relaxed text-[#16241B] whitespace-pre-wrap font-sans select-text"
+                  className="w-full h-full overflow-auto app-canvas p-4 sm:p-6 text-[14px] leading-relaxed whitespace-pre-wrap select-text"
                 >
                   {originalPreviewText}
                 </pre>
@@ -2252,14 +2523,14 @@ export default function App() {
                   className="w-full h-full border-0 block bg-white"
                 />
               ) : (
-                <div className="h-full w-full bg-[#F8FBF9] flex items-center justify-center text-[13.5px] text-[#5F7366]">
+                <div className="h-full w-full app-canvas flex items-center justify-center text-[13.5px] app-muted">
                   اختر مستنداً لعرض معاينته هنا
                 </div>
               )
             ) : previewText !== null ? (
               <pre
-                dir="rtl"
-                className="w-full h-full overflow-auto bg-[#F8FBF9] p-4 sm:p-6 text-[14px] leading-relaxed text-[#16241B] whitespace-pre-wrap font-sans select-text"
+                dir="auto"
+                className="w-full h-full overflow-auto app-canvas p-4 sm:p-6 text-[14px] leading-relaxed whitespace-pre-wrap select-text"
               >
                 {previewText}
               </pre>
@@ -2271,7 +2542,7 @@ export default function App() {
                 className="w-full h-full border-0 block bg-white"
               />
             ) : (
-              <div className="h-full w-full bg-[#F8FBF9] flex items-center justify-center text-[13.5px] text-[#5F7366]">
+              <div className="h-full w-full app-canvas flex items-center justify-center text-[13.5px] app-muted">
                 ستظهر المعاينة المترجمة هنا بعد اكتمال الترجمة
               </div>
             )}
@@ -2282,45 +2553,41 @@ export default function App() {
       {/* Install & APK Packaging Modal */}
       {showInstallGuide && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
           onClick={() => setShowInstallGuide(false)}
         >
           <div
             role="dialog"
             aria-modal="true"
             aria-labelledby="install-guide-title"
-            className="w-full max-w-md rounded-3xl bg-white border border-[#D6E4DA] p-6 text-right shadow-lg"
+            className="w-full max-w-md rounded-3xl app-surface border app-border p-6 shadow-lg"
             onClick={(e) => e.stopPropagation()}
           >
-            <h2 id="install-guide-title" className="text-[17px] font-semibold text-[#16241B]">
+            <h2 id="install-guide-title" className="text-[17px] font-semibold">
               تثبيت التطبيق وملف APK
             </h2>
 
-            <div className="mt-3.5 space-y-3 text-[13px] leading-relaxed text-[#5F7366]">
-              <div className="rounded-2xl bg-[#F8FBF9] border border-[#E2EDE5] p-3">
-                <p className="font-semibold text-[#16241B]">أندرويد (تثبيت مباشر كتطبيق)</p>
+            <div className="mt-3.5 space-y-3 text-[13px] leading-relaxed app-muted">
+              <div className="rounded-2xl app-canvas/70 border app-border p-3">
+                <p className="font-semibold text-[var(--text-primary)]">أندرويد (تثبيت مباشر كتطبيق)</p>
                 <p className="mt-1">
                   من قائمة متصفح Chrome (⋮) اختر <strong>تثبيت التطبيق</strong> ليظهر كأي تطبيق على هاتفك.
                 </p>
               </div>
 
-              <div className="rounded-2xl bg-[#F8FBF9] border border-[#E2EDE5] p-3">
-                <p className="font-semibold text-[#16241B]">آيفون (Safari)</p>
+              <div className="rounded-2xl app-canvas/70 border app-border p-3">
+                <p className="font-semibold text-[var(--text-primary)]">آيفون (Safari)</p>
                 <p className="mt-1">
                   اضغط أيقونة المشاركة{" "}
-                  <Share className="inline w-4 h-4 text-[#2B7A56] mx-0.5 align-text-bottom" /> ثم{" "}
+                  <Share className="inline w-4 h-4 app-accent-text mx-0.5 align-text-bottom" /> ثم{" "}
                   <strong>إضافة إلى الشاشة الرئيسية</strong>.
                 </p>
               </div>
 
-              <div className="rounded-2xl bg-[#F8FBF9] border border-[#E2EDE5] p-3">
-                <p className="font-semibold text-[#16241B]">الحصول على ملف APK</p>
+              <div className="rounded-2xl app-canvas/70 border app-border p-3">
+                <p className="font-semibold text-[var(--text-primary)]">ملف Android APK الأصلي</p>
                 <p className="mt-1">
-                  لا يمكن توليد ملف APK موقّع داخل المتصفح مباشرة؛ يمكنك نسخ رابط التطبيق واستخدام{" "}
-                  <span dir="ltr" className="font-medium text-[#16241B]">
-                    pwabuilder.com
-                  </span>{" "}
-                  لتغليفه بصيغة APK.
+                  يُبنى ملف Universal APK الرسمي عبر مشروع Capacitor في المستودع بواسطة GitHub Actions، ولا يمكن توليده مباشرة من داخل المتصفح.
                 </p>
               </div>
             </div>
@@ -2339,7 +2606,7 @@ export default function App() {
                       setLinkCopied(false);
                     });
                 }}
-                className="flex-1 min-h-[44px] px-4 rounded-2xl bg-[#E8F3EC] hover:bg-[#DCECE2] text-[#2B7A56] text-[13.5px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                className="flex-1 min-h-[44px] px-4 rounded-2xl app-soft border app-border app-accent-text text-[13.5px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-opacity hover:opacity-90"
               >
                 {linkCopied ? (
                   <>
@@ -2357,7 +2624,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setShowInstallGuide(false)}
-                className="flex-1 min-h-[44px] px-4 rounded-2xl bg-[#2B7A56] hover:bg-[#226345] text-white text-[14px] font-semibold cursor-pointer transition-colors"
+                className="flex-1 min-h-[44px] px-4 rounded-2xl app-accent-btn text-[14px] font-semibold cursor-pointer transition-opacity"
               >
                 حسناً
               </button>
@@ -2365,11 +2632,29 @@ export default function App() {
           </div>
         </div>
       )}
-      {/* Full-Screen Language Models Manager */}
+      {/* Fixed 6-Tab Bottom Navigation Bar (hidden on full-screen document preview Page 2) */}
+      {!(activeTab === "files" && activePage === 1) && (
+        <BottomNav
+          activeTab={activeTab}
+          hasUpdateBadge={updateCheckResult?.status === "update_available"}
+          onSelectTab={(tab) => {
+            if (tab === "settings" && activeTab !== "settings") {
+              setSettingsInitialSection("root");
+            }
+            setActiveTab(tab);
+            if (tab === "files") {
+              setActivePage(0);
+            }
+          }}
+        />
+      )}
+
+      {/* Full-Screen Language & OCR Models Manager */}
       {showModelsManager && (
-        <div className="fixed inset-0 z-50 bg-[#F2F7F3]">
+        <div className="fixed inset-0 z-50 app-canvas">
           <LanguageModelsView
             isOnline={isOnline}
+            initialSection={modelsInitialSection}
             onBack={() => setShowModelsManager(false)}
           />
         </div>

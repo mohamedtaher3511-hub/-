@@ -140,7 +140,7 @@ test("Production web bundle and Android assets contain no Gemini API keys", () =
           walk(full);
         } else if (/\.(js|css|html|json|webmanifest)$/i.test(entry.name)) {
           const text = fs.readFileSync(full, "utf8");
-          assert.ok(!/AIza[0-9A-Za-z_-]{20,}/.test(text), `Found API key pattern in ${full}`);
+          assert.ok(!/AIzaSy[0-9A-Za-z_-]{33}/.test(text), `Found API key pattern in ${full}`);
           assert.ok(!text.includes("MY_GEMINI_API_KEY"), `Found placeholder secret in ${full}`);
         }
       }

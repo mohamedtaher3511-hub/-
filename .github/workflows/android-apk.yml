@@ -74,6 +74,12 @@ jobs:
             echo "VITE_API_BASE_URL is empty — building 100% offline-first local ML Kit APK (no external server required)."
           fi
 
+      - name: Dependency security audit (report only)
+        run: |
+          mkdir -p build-reports
+          npm audit --omit=dev > build-reports/npm-audit.txt 2>&1 || true
+          head -n 60 build-reports/npm-audit.txt || true
+
       - name: TypeScript check (lint)
         run: npm run lint
 
@@ -93,7 +99,7 @@ jobs:
         working-directory: android
         run: ./gradlew assembleDebug --stacktrace --no-daemon
 
-      - name: Verify generated APK artifact & ABI support
+      - name: Verify generated APK artifact, ABI support & offline OCR engine
         run: |
           APK_PATH="android/app/build/outputs/apk/debug/app-debug.apk"
           if [ ! -f "$APK_PATH" ]; then
@@ -109,8 +115,24 @@ jobs:
             echo "::error::Missing 32-bit ARM (armeabi-v7a) native libraries inside APK!"
             exit 1
           }
-          echo "Verified armeabi-v7a native libraries present." | tee -a build-reports/apk-info.txt
-          grep -E "lib/(armeabi-v7a|arm64-v8a)/" build-reports/apk-contents-all.txt | head -n 40 > build-reports/apk-abis.txt || true
+          grep -q "assets/public/ocr/worker.min.js" build-reports/apk-contents-all.txt || {
+            echo "::error::Missing bundled offline OCR worker (assets/public/ocr/worker.min.js)!"
+            exit 1
+          }
+          grep -q "assets/public/ocr/core/tesseract-core-lstm.wasm.js" build-reports/apk-contents-all.txt || {
+            echo "::error::Missing bundled offline OCR WASM core!"
+            exit 1
+          }
+          echo "Verified armeabi-v7a native libraries and bundled offline OCR assets." | tee -a build-reports/apk-info.txt
+          APK_SHA=$(sha256sum "$APK_PATH" | awk '{print $1}')
+          APK_SIZE=$(stat -c%s "$APK_PATH")
+          cat > build-reports/update-manifest-snippet.json <<EOF
+          {
+            "sha256": "${APK_SHA}",
+            "sizeBytes": ${APK_SIZE}
+          }
+          EOF
+          grep -E "lib/(armeabi-v7a|arm64-v8a|x86|x86_64)/" build-reports/apk-contents-all.txt | head -n 60 > build-reports/apk-abis.txt || true
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
