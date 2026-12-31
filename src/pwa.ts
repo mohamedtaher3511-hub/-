@@ -1,3 +1,5 @@
+import { Capacitor, type PluginListenerHandle } from "@capacitor/core";
+import { Network } from "@capacitor/network";
 import { useEffect, useState } from "react";
 
 interface BeforeInstallPromptEvent extends Event {
@@ -7,10 +9,21 @@ interface BeforeInstallPromptEvent extends Event {
 
 export function usePWAInstall() {
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
-  const [isInstalled, setIsInstalled] = useState(false);
+  const [isInstalled, setIsInstalled] = useState(() => {
+    try {
+      return Capacitor.isNativePlatform();
+    } catch {
+      return false;
+    }
+  });
   const [isIOS, setIsIOS] = useState(false);
 
   useEffect(() => {
+    if (Capacitor.isNativePlatform()) {
+      setIsInstalled(true);
+      return;
+    }
+
     const isStandalone =
       window.matchMedia("(display-mode: standalone)").matches ||
       (window.navigator as unknown as { standalone?: boolean }).standalone === true;
@@ -66,9 +79,37 @@ export function useOnlineStatus() {
     const onOffline = () => setIsOnline(false);
     window.addEventListener("online", onOnline);
     window.addEventListener("offline", onOffline);
+
+    let disposed = false;
+    let netHandle: PluginListenerHandle | null = null;
+
+    if (Capacitor.isNativePlatform()) {
+      void Network.getStatus()
+        .then((status) => {
+          if (!disposed) setIsOnline(status.connected);
+        })
+        .catch(() => {});
+
+      void Network.addListener("networkStatusChange", (status) => {
+        if (!disposed) setIsOnline(status.connected);
+      })
+        .then((h) => {
+          if (disposed) {
+            void h.remove();
+          } else {
+            netHandle = h;
+          }
+        })
+        .catch(() => {});
+    }
+
     return () => {
+      disposed = true;
       window.removeEventListener("online", onOnline);
       window.removeEventListener("offline", onOffline);
+      if (netHandle) {
+        void netHandle.remove();
+      }
     };
   }, []);
 

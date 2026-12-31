@@ -18,6 +18,9 @@ import { buildPdfPreviewHtml, translatePdf } from "./server/pdfTranslator.ts";
 
 const PORT = 3000;
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
+const MAX_JOBS_IN_MEMORY = 30;
+const JOB_TTL_MS = 10 * 60 * 1000;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -42,6 +45,7 @@ type TranslationJob = {
   progress: number; // 0..1
   stage: string;
   done: boolean;
+  cancelled: boolean;
   error: string | null;
   outputBuffer: Buffer | null;
   previewHtml: string | null;
@@ -54,18 +58,95 @@ type TranslationJob = {
 
 const jobs = new Map<string, TranslationJob>();
 
-// Periodically purge expired jobs (older than 10 minutes)
-setInterval(() => {
+function releaseJobMemory(job: TranslationJob) {
+  job.outputBuffer = null;
+  job.previewHtml = null;
+  job.originalPreviewHtml = null;
+}
+
+function evictExpiredAndExcessJobs() {
   const now = Date.now();
   for (const [id, job] of jobs.entries()) {
-    if (now - job.createdAt > 10 * 60 * 1000) {
-      job.outputBuffer = null;
-      job.previewHtml = null;
-      job.originalPreviewHtml = null;
+    if (now - job.createdAt > JOB_TTL_MS) {
+      releaseJobMemory(job);
       jobs.delete(id);
     }
   }
+  if (jobs.size >= MAX_JOBS_IN_MEMORY) {
+    // Evict oldest completed or cancelled jobs first to bound RAM
+    const sorted = Array.from(jobs.values()).sort((a, b) => a.createdAt - b.createdAt);
+    for (const candidate of sorted) {
+      if (jobs.size < MAX_JOBS_IN_MEMORY) break;
+      if (candidate.done || candidate.cancelled) {
+        releaseJobMemory(candidate);
+        jobs.delete(candidate.id);
+      }
+    }
+  }
+}
+
+// Periodically purge expired jobs (older than 10 minutes)
+setInterval(() => {
+  evictExpiredAndExcessJobs();
 }, 60 * 1000).unref();
+
+function buildAllowedOrigins(): Set<string> {
+  const origins = new Set<string>([
+    "https://localhost",
+    "capacitor://localhost",
+    "ionic://localhost",
+  ]);
+  const appUrl = process.env.APP_URL?.trim();
+  if (appUrl) {
+    try {
+      origins.add(new URL(appUrl).origin);
+    } catch {
+      // Ignore malformed APP_URL
+    }
+  }
+  const extra = process.env.CORS_ALLOWED_ORIGINS?.trim();
+  if (extra) {
+    for (const item of extra.split(",")) {
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      try {
+        origins.add(new URL(trimmed).origin);
+      } catch {
+        // Ignore invalid origin entry
+      }
+    }
+  }
+  return origins;
+}
+
+function createRateLimiter(maxPerMinute: number): express.RequestHandler {
+  const buckets = new Map<string, { count: number; resetAt: number }>();
+  setInterval(() => {
+    const now = Date.now();
+    for (const [ip, entry] of buckets.entries()) {
+      if (now >= entry.resetAt) buckets.delete(ip);
+    }
+  }, 60 * 1000).unref();
+
+  return (req, res, next) => {
+    const now = Date.now();
+    const key = req.ip || req.socket.remoteAddress || "unknown";
+    let bucket = buckets.get(key);
+    if (!bucket || now >= bucket.resetAt) {
+      bucket = { count: 0, resetAt: now + 60_000 };
+      buckets.set(key, bucket);
+    }
+    bucket.count += 1;
+    if (bucket.count > maxPerMinute) {
+      res.setHeader("Retry-After", String(Math.ceil((bucket.resetAt - now) / 1000)));
+      res.status(429).json({
+        error: "تم إرسال عدد كبير من الطلبات. يرجى الانتظار دقيقة ثم المحاولة مرة أخرى.",
+      });
+      return;
+    }
+    next();
+  };
+}
 
 function formatTranslationError(err: unknown): { status: number; message: string } {
   const message = err instanceof Error ? err.message : String(err);
@@ -120,9 +201,63 @@ async function buildAnyPreviewHtml(ext: string, buffer: Buffer): Promise<string 
 
 async function startServer() {
   const app = express();
+  app.set("trust proxy", 1);
+  app.disable("x-powered-by");
+
+  const allowedOrigins = buildAllowedOrigins();
+  const parsedUploadLimit = Number(process.env.RATE_LIMIT_MAX_PER_MIN);
+  const uploadRateLimit = Number.isFinite(parsedUploadLimit) && parsedUploadLimit > 0
+    ? Math.floor(parsedUploadLimit)
+    : 30;
+  const uploadLimiter = createRateLimiter(uploadRateLimit);
+  const statusLimiter = createRateLimiter(Math.max(120, uploadRateLimit * 4));
+
+  // Security headers + scoped CORS for Capacitor Android/Web clients on /api/*
+  app.use("/api", (req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    const origin = req.headers.origin;
+    if (origin) {
+      const forwardedHost = (req.headers["x-forwarded-host"] as string | undefined)
+        ?.split(",")[0]
+        ?.trim();
+      const host = forwardedHost || req.headers.host;
+      let sameHost = false;
+      if (host) {
+        try {
+          sameHost = new URL(origin).host === host;
+        } catch {
+          sameHost = false;
+        }
+      }
+      if (sameHost || allowedOrigins.has(origin)) {
+        res.setHeader("Access-Control-Allow-Origin", origin);
+        res.setHeader("Vary", "Origin");
+        res.setHeader("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS");
+        res.setHeader("Access-Control-Allow-Headers", "Content-Type,X-Requested-With");
+        res.setHeader(
+          "Access-Control-Expose-Headers",
+          "Content-Length,Content-Disposition,X-Output-Filename"
+        );
+      }
+    }
+    if (req.method === "OPTIONS") {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
 
   app.get("/api/health", (_req, res) => {
-    res.json({ ok: true });
+    res.setHeader("Cache-Control", "no-store");
+    res.json({
+      ok: true,
+      service: "mostanad-translator",
+      geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+      storage: "in-memory",
+      maxFileBytes: MAX_FILE_BYTES,
+      jobTtlSeconds: Math.round(JOB_TTL_MS / 1000),
+      supportedExtensions: Object.keys(MIME_BY_EXT),
+    });
   });
 
   const handleUploadMiddleware: express.RequestHandler = (req, res, next) => {
@@ -140,7 +275,7 @@ async function startServer() {
   };
 
   // Generate sandbox-safe preview HTML for any uploaded original document (PDF/Word/PPTX/XLSX/HTML)
-  app.post("/api/preview-original", handleUploadMiddleware, async (req, res) => {
+  app.post("/api/preview-original", uploadLimiter, handleUploadMiddleware, async (req, res) => {
     const file = req.file;
     if (!file) {
       res.status(400).json({ error: "يرجى اختيار مستند." });
@@ -156,7 +291,7 @@ async function startServer() {
     res.json({ html });
   });
 
-  app.post("/api/translate/start", handleUploadMiddleware, (req, res) => {
+  app.post("/api/translate/start", uploadLimiter, handleUploadMiddleware, (req, res) => {
     const file = req.file;
     if (!file) {
       res.status(400).json({ error: "يرجى اختيار مستند للترجمة." });
@@ -175,6 +310,14 @@ async function startServer() {
       return;
     }
 
+    evictExpiredAndExcessJobs();
+    if (jobs.size >= MAX_JOBS_IN_MEMORY) {
+      res.status(503).json({
+        error: "الخادم مشغول حالياً بمعالجة عدة ملفات. يرجى المحاولة بعد لحظات.",
+      });
+      return;
+    }
+
     const bilingual = req.body?.bilingual === "true";
     const stem = safeBaseName.slice(0, safeBaseName.length - ext.length) || "document";
     const outputFilename = `${stem}_${bilingual ? "bilingual" : "ar"}${ext}`;
@@ -186,6 +329,7 @@ async function startServer() {
       progress: 0.02,
       stage: "تم استلام الملف",
       done: false,
+      cancelled: false,
       error: null,
       outputBuffer: null,
       previewHtml: null,
@@ -207,6 +351,7 @@ async function startServer() {
       ]);
 
     const origPreviewPromise = previewTimeout(buildAnyPreviewHtml(ext, file.buffer)).then((html) => {
+      if (job.cancelled) return;
       if (html) {
         job.originalPreviewHtml = html;
         job.emitter.emit("update");
@@ -217,6 +362,7 @@ async function startServer() {
       ext,
       file.buffer,
       (fraction, label) => {
+        if (job.cancelled) return;
         job.progress = Math.max(job.progress, Math.min(0.95, fraction));
         job.stage = label;
         job.emitter.emit("update");
@@ -224,6 +370,7 @@ async function startServer() {
       bilingual
     )
       .then(async (outputBuffer) => {
+        if (job.cancelled) return;
         job.outputBuffer = outputBuffer;
         job.progress = Math.max(job.progress, 0.95);
         job.stage = "جاري تجهيز المعاينة...";
@@ -232,6 +379,10 @@ async function startServer() {
           previewTimeout(buildAnyPreviewHtml(ext, outputBuffer)),
           origPreviewPromise,
         ]);
+        if (job.cancelled) {
+          releaseJobMemory(job);
+          return;
+        }
         job.previewHtml = transPreview;
         job.progress = 1;
         job.stage = "اكتملت الترجمة";
@@ -239,6 +390,7 @@ async function startServer() {
         job.emitter.emit("update");
       })
       .catch((err: unknown) => {
+        if (job.cancelled) return;
         const formatted = formatTranslationError(err);
         console.error("Translation job error:", err);
         job.error = formatted.message;
@@ -247,9 +399,30 @@ async function startServer() {
       });
   });
 
-  app.get("/api/translate/status/:jobId", (req, res) => {
-    const { jobId } = req.params;
-    const job = jobs.get(jobId);
+  const getValidatedJob = (jobId: string): TranslationJob | null => {
+    if (!UUID_RE.test(jobId)) return null;
+    return jobs.get(jobId) ?? null;
+  };
+
+  app.post("/api/translate/cancel/:jobId", statusLimiter, (req, res) => {
+    const job = getValidatedJob(req.params.jobId);
+    if (!job) {
+      res.status(404).json({ error: "جلسة الترجمة غير موجودة أو انتهت صلاحيتها." });
+      return;
+    }
+    job.cancelled = true;
+    job.done = true;
+    job.stage = "تم إلغاء الترجمة";
+    releaseJobMemory(job);
+    job.emitter.emit("update");
+    setTimeout(() => {
+      jobs.delete(job.id);
+    }, 30 * 1000).unref();
+    res.json({ ok: true, cancelled: true });
+  });
+
+  app.get("/api/translate/status/:jobId", statusLimiter, (req, res) => {
+    const job = getValidatedJob(req.params.jobId);
     if (!job) {
       res.status(404).json({ error: "جلسة الترجمة غير موجودة أو انتهت صلاحيتها." });
       return;
@@ -259,6 +432,7 @@ async function startServer() {
       progress: job.progress,
       stage: job.stage,
       done: job.done,
+      cancelled: job.cancelled,
       error: job.error,
       outputFilename: job.outputFilename,
       outputSizeBytes: job.outputBuffer?.length ?? null,
@@ -267,9 +441,8 @@ async function startServer() {
     });
   });
 
-  app.get("/api/translate/progress/:jobId", (req, res) => {
-    const { jobId } = req.params;
-    const job = jobs.get(jobId);
+  app.get("/api/translate/progress/:jobId", statusLimiter, (req, res) => {
+    const job = getValidatedJob(req.params.jobId);
     if (!job) {
       res.status(404).json({ error: "جلسة الترجمة غير موجودة أو انتهت صلاحيتها." });
       return;
@@ -286,6 +459,7 @@ async function startServer() {
         progress: job.progress,
         stage: job.stage,
         done: job.done,
+        cancelled: job.cancelled,
         error: job.error,
         outputFilename: job.outputFilename,
         outputSizeBytes: job.outputBuffer?.length ?? null,
@@ -315,10 +489,9 @@ async function startServer() {
     sendSnapshot();
   });
 
-  app.get("/api/translate/preview/:jobId", (req, res) => {
-    const { jobId } = req.params;
-    const job = jobs.get(jobId);
-    if (!job || !job.done || !job.previewHtml) {
+  app.get("/api/translate/preview/:jobId", statusLimiter, (req, res) => {
+    const job = getValidatedJob(req.params.jobId);
+    if (!job || !job.done || job.cancelled || !job.previewHtml) {
       res.status(404).json({ error: "المعاينة غير متوفرة." });
       return;
     }
@@ -326,10 +499,9 @@ async function startServer() {
     res.send(job.previewHtml);
   });
 
-  app.get("/api/translate/preview-original/:jobId", (req, res) => {
-    const { jobId } = req.params;
-    const job = jobs.get(jobId);
-    if (!job || !job.originalPreviewHtml) {
+  app.get("/api/translate/preview-original/:jobId", statusLimiter, (req, res) => {
+    const job = getValidatedJob(req.params.jobId);
+    if (!job || job.cancelled || !job.originalPreviewHtml) {
       res.status(404).json({ error: "المعاينة الأصلية غير متوفرة." });
       return;
     }
@@ -337,10 +509,9 @@ async function startServer() {
     res.send(job.originalPreviewHtml);
   });
 
-  app.get("/api/translate/result/:jobId", (req, res) => {
-    const { jobId } = req.params;
-    const job = jobs.get(jobId);
-    if (!job || !job.done || !job.outputBuffer) {
+  app.get("/api/translate/result/:jobId", statusLimiter, (req, res) => {
+    const job = getValidatedJob(req.params.jobId);
+    if (!job || !job.done || job.cancelled || !job.outputBuffer) {
       res.status(404).json({ error: "المستند المترجم غير متوفر." });
       return;
     }
@@ -353,14 +524,12 @@ async function startServer() {
     res.send(job.outputBuffer);
 
     setTimeout(() => {
-      job.outputBuffer = null;
-      job.previewHtml = null;
-      job.originalPreviewHtml = null;
-      jobs.delete(jobId);
+      releaseJobMemory(job);
+      jobs.delete(job.id);
     }, 5 * 60 * 1000).unref();
   });
 
-  app.post("/api/translate", handleUploadMiddleware, async (req, res) => {
+  app.post("/api/translate", uploadLimiter, handleUploadMiddleware, async (req, res) => {
     const file = req.file;
     if (!file) {
       res.status(400).json({ error: "يرجى اختيار مستند للترجمة." });

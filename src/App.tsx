@@ -13,6 +13,7 @@ import {
   Loader2,
   RotateCcw,
   Share,
+  Share2,
   Smartphone,
   Upload,
   WifiOff,
@@ -29,6 +30,17 @@ import {
   type CachedTranslatedDoc,
   type QueuedTranslationJob,
 } from "./pwa.ts";
+import {
+  buildApiHeaders,
+  getApiConfigIssue,
+  isNativeApp,
+  resolveApiUrl,
+} from "./lib/apiConfig.ts";
+import {
+  saveTranslatedFile,
+  shareTranslatedFile,
+  subscribeNativeLifecycle,
+} from "./lib/native.ts";
 
 type TranslationPhase = "idle" | "ready" | "translating" | "done";
 type ActiveStepKey = "upload" | "translate" | "download";
@@ -106,10 +118,13 @@ export default function App() {
 
   const isOnline = useOnlineStatus();
   const { isInstallable, isInstalled, install } = usePWAInstall();
+  const apiConfigIssue = getApiConfigIssue();
+  const nativePlatform = isNativeApp();
   const [showInstallGuide, setShowInstallGuide] = useState(false);
   const [linkCopied, setLinkCopied] = useState(false);
   const [offlineDoc, setOfflineDoc] = useState<CachedTranslatedDoc | null>(null);
   const [queuedJob, setQueuedJob] = useState<QueuedTranslationJob | null>(null);
+  const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
   const autoResumeLockRef = useRef(false);
 
   useEffect(() => {
@@ -165,6 +180,7 @@ export default function App() {
 
   // Output & Preview states
   const [downloadUrl, setDownloadUrl] = useState<string | null>(null);
+  const [outputBlob, setOutputBlob] = useState<Blob | null>(null);
   const [outputFilename, setOutputFilename] = useState("");
   const [outputSizeBytes, setOutputSizeBytes] = useState<number | null>(null);
   const [visualPreviewHtml, setVisualPreviewHtml] = useState<string | null>(null);
@@ -175,6 +191,8 @@ export default function App() {
   const [originalPreviewLoading, setOriginalPreviewLoading] = useState(false);
 
   // Transfer & smoothing refs
+  const activeJobIdRef = useRef<string | null>(null);
+  const downloadUrlRef = useRef<string | null>(null);
   const activeXhrRef = useRef<XMLHttpRequest | null>(null);
   const activeSseRef = useRef<EventSource | null>(null);
   const activePollRef = useRef<number | null>(null);
@@ -182,6 +200,8 @@ export default function App() {
   const origPreviewAbortRef = useRef<AbortController | null>(null);
   const rafRef = useRef<number | null>(null);
   const timerRef = useRef<number | null>(null);
+  const showInstallGuideRef = useRef(false);
+  const activePageRef = useRef<0 | 1>(0);
 
   // Long-press fullscreen timer refs
   const longPressTimerRef = useRef<number | null>(null);
@@ -272,13 +292,51 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    downloadUrlRef.current = downloadUrl;
+  }, [downloadUrl]);
+
+  useEffect(() => {
+    showInstallGuideRef.current = showInstallGuide;
+  }, [showInstallGuide]);
+
+  useEffect(() => {
+    activePageRef.current = activePage;
+  }, [activePage]);
+
+  useEffect(() => {
+    return subscribeNativeLifecycle({
+      onBackButton: () => {
+        if (showInstallGuideRef.current) {
+          setShowInstallGuide(false);
+          return true;
+        }
+        if (activePageRef.current === 1) {
+          setIsSwiping(false);
+          setDragOffsetPx(0);
+          setActivePage(0);
+          return true;
+        }
+        return false;
+      },
+      onResume: () => {
+        const jid = activeJobIdRef.current;
+        if (jid && !apiConfigIssue) {
+          void fetch(resolveApiUrl(`/api/translate/status/${encodeURIComponent(jid)}`), {
+            headers: buildApiHeaders(),
+          }).catch(() => {});
+        }
+      },
+    });
+  }, [apiConfigIssue]);
+
+  useEffect(() => {
     return () => {
       stopActiveTransfers();
       clearLongPressTimer();
       origPreviewAbortRef.current?.abort();
-      revokeUrl(downloadUrl);
+      revokeUrl(downloadUrlRef.current);
     };
-  }, [clearLongPressTimer, downloadUrl, revokeUrl, stopActiveTransfers]);
+  }, [clearLongPressTimer, revokeUrl, stopActiveTransfers]);
 
   const startSmoothAnimator = useCallback(() => {
     if (rafRef.current !== null) {
@@ -332,10 +390,20 @@ export default function App() {
   }, []);
 
   const handleReset = useCallback(() => {
+    const activeJobId = activeJobIdRef.current;
+    activeJobIdRef.current = null;
+    if (activeJobId && !apiConfigIssue) {
+      void fetch(resolveApiUrl(`/api/translate/cancel/${encodeURIComponent(activeJobId)}`), {
+        method: "POST",
+        headers: buildApiHeaders(),
+      }).catch(() => {});
+    }
     stopActiveTransfers();
     origPreviewAbortRef.current?.abort();
     revokeUrl(downloadUrl);
     setDownloadUrl(null);
+    setOutputBlob(null);
+    setSaveFeedback(null);
     setOutputFilename("");
     setOutputSizeBytes(null);
     setVisualPreviewHtml(null);
@@ -378,7 +446,7 @@ export default function App() {
     if (fileInputRef.current) {
       fileInputRef.current.value = "";
     }
-  }, [downloadUrl, revokeUrl, stopActiveTransfers]);
+  }, [apiConfigIssue, downloadUrl, revokeUrl, stopActiveTransfers]);
 
   const acceptFile = useCallback(
     async (file: File | undefined | null) => {
@@ -411,13 +479,18 @@ export default function App() {
       } else if (ext === ".html" || ext === ".htm") {
         const html = await file.text().catch(() => null);
         setOriginalPreviewHtml(html);
-      } else if (isOnline) {
+      } else if (isOnline && !apiConfigIssue) {
         const controller = new AbortController();
         origPreviewAbortRef.current = controller;
         setOriginalPreviewLoading(true);
         const fd = new FormData();
         fd.append("file", file);
-        fetch("/api/preview-original", { method: "POST", body: fd, signal: controller.signal })
+        fetch(resolveApiUrl("/api/preview-original"), {
+          method: "POST",
+          body: fd,
+          headers: buildApiHeaders(),
+          signal: controller.signal,
+        })
           .then((r) => (r.ok ? r.json() : null))
           .then((data) => {
             if (data?.html) {
@@ -434,7 +507,7 @@ export default function App() {
           });
       }
     },
-    [downloadUrl, isOnline, revokeUrl]
+    [apiConfigIssue, downloadUrl, isOnline, revokeUrl]
   );
 
   const handleOpenOfflineDoc = useCallback(() => {
@@ -442,6 +515,8 @@ export default function App() {
     revokeUrl(downloadUrl);
     const url = URL.createObjectURL(offlineDoc.blob);
     setDownloadUrl(url);
+    setOutputBlob(offlineDoc.blob);
+    setSaveFeedback(null);
     setOutputFilename(offlineDoc.outputFilename);
     setOutputSizeBytes(offlineDoc.sizeBytes);
     setVisualPreviewHtml(offlineDoc.previewHtml);
@@ -454,13 +529,48 @@ export default function App() {
     setActivePage(1);
   }, [downloadUrl, offlineDoc, revokeUrl]);
 
+  const handleSaveOutput = useCallback(async () => {
+    if (!outputBlob || !outputFilename) return;
+    try {
+      const result = await saveTranslatedFile(outputBlob, outputFilename);
+      setSaveFeedback(
+        result.native
+          ? `تم حفظ الملف في: ${result.locationLabel}`
+          : "تم بدء تنزيل الملف."
+      );
+      window.setTimeout(() => setSaveFeedback(null), 4000);
+    } catch {
+      setErrorMessage("تعذر حفظ الملف على الجهاز. تحقق من مساحة التخزين والأذونات.");
+    }
+  }, [outputBlob, outputFilename]);
+
+  const handleShareOutput = useCallback(async () => {
+    if (!outputBlob || !outputFilename) return;
+    try {
+      const shared = await shareTranslatedFile(outputBlob, outputFilename);
+      if (!shared) {
+        await handleSaveOutput();
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "";
+      if (!msg.toLowerCase().includes("cancel")) {
+        setErrorMessage("تعذرت مشاركة الملف عبر تطبيقات الجهاز.");
+      }
+    }
+  }, [handleSaveOutput, outputBlob, outputFilename]);
+
   const startTranslation = useCallback(
     async (fileToTranslate: File, useBilingual: boolean) => {
+      if (apiConfigIssue) {
+        setErrorMessage(apiConfigIssue);
+        return;
+      }
       if (!isOnline) {
         setErrorMessage("تتطلب ترجمة مستند جديد اتصالاً بالإنترنت لتشغيل الذكاء الاصطناعي.");
         return;
       }
 
+      setSaveFeedback(null);
       stopActiveTransfers();
       setSelectedFile(fileToTranslate);
       setBilingual(useBilingual);
@@ -534,7 +644,8 @@ export default function App() {
         (resolve, reject) => {
           const xhr = new XMLHttpRequest();
           activeXhrRef.current = xhr;
-          xhr.open("POST", "/api/translate/start");
+          xhr.open("POST", resolveApiUrl("/api/translate/start"));
+          xhr.setRequestHeader("X-Requested-With", "MostanadTranslator");
 
           xhr.upload.onprogress = (ev) => {
             if (ev.lengthComputable && ev.total > 0) {
@@ -585,6 +696,8 @@ export default function App() {
           xhr.send(formData);
         }
       );
+
+      activeJobIdRef.current = jobId;
 
       // Phase 2: Translation (12% -> 92% of overall)
       setActiveStep("translate");
@@ -701,7 +814,9 @@ export default function App() {
           }
         };
 
-        const sse = new EventSource(`/api/translate/progress/${encodeURIComponent(jobId)}`);
+        const sse = new EventSource(
+          resolveApiUrl(`/api/translate/progress/${encodeURIComponent(jobId)}`)
+        );
         activeSseRef.current = sse;
 
         sse.onmessage = (event) => {
@@ -721,14 +836,22 @@ export default function App() {
 
         activePollRef.current = window.setInterval(async () => {
           try {
-            const r = await fetch(`/api/translate/status/${encodeURIComponent(jobId)}`);
+            const r = await fetch(
+              resolveApiUrl(`/api/translate/status/${encodeURIComponent(jobId)}`),
+              { headers: buildApiHeaders() }
+            );
             if (!r.ok) {
               if (r.status === 404) {
                 finishError("انتهت جلسة الترجمة على الخادم. يرجى المحاولة مرة أخرى.");
               }
               return;
             }
-            applyStatusSnapshot(await r.json());
+            const snap = await r.json();
+            if (snap.cancelled) {
+              finishError("__ABORTED__");
+              return;
+            }
+            applyStatusSnapshot(snap);
           } catch {
             // Transient network error ignored
           }
@@ -741,9 +864,13 @@ export default function App() {
       activeAbortRef.current = controller;
       const downloadStartMs = performance.now();
 
-      const res = await fetch(`/api/translate/result/${encodeURIComponent(jobId)}`, {
-        signal: controller.signal,
-      });
+      const res = await fetch(
+        resolveApiUrl(`/api/translate/result/${encodeURIComponent(jobId)}`),
+        {
+          headers: buildApiHeaders(),
+          signal: controller.signal,
+        }
+      );
       if (!res.ok) {
         const errPayload = await res.json().catch(() => null);
         throw new Error(errPayload?.error || "تعذر تنزيل المستند المترجم.");
@@ -806,9 +933,10 @@ export default function App() {
         previewHtmlStr = await blob.text();
       } else if (sseResult.hasVisualPreview) {
         setPreviewText(null);
-        const prevRes = await fetch(`/api/translate/preview/${encodeURIComponent(jobId)}`).catch(
-          () => null
-        );
+        const prevRes = await fetch(
+          resolveApiUrl(`/api/translate/preview/${encodeURIComponent(jobId)}`),
+          { headers: buildApiHeaders() }
+        ).catch(() => null);
         if (prevRes?.ok) {
           previewHtmlStr = await prevRes.text();
         }
@@ -817,7 +945,8 @@ export default function App() {
       let resolvedOrigHtml = originalPreviewHtml;
       if (!resolvedOrigHtml && sseResult.hasOriginalPreview) {
         const origRes = await fetch(
-          `/api/translate/preview-original/${encodeURIComponent(jobId)}`
+          resolveApiUrl(`/api/translate/preview-original/${encodeURIComponent(jobId)}`),
+          { headers: buildApiHeaders() }
         ).catch(() => null);
         if (origRes?.ok) {
           resolvedOrigHtml = await origRes.text();
@@ -832,8 +961,10 @@ export default function App() {
         : `${stem}_${useBilingual ? "bilingual" : "ar"}${ext}`;
 
       const objectUrl = URL.createObjectURL(blob);
+      activeJobIdRef.current = null;
       stopActiveTransfers();
       setDownloadUrl(objectUrl);
+      setOutputBlob(blob);
       setOutputFilename(finalName);
       setOutputSizeBytes(blob.size);
       setVisualPreviewHtml(previewHtmlStr);
@@ -857,6 +988,7 @@ export default function App() {
       setPreviewTab("translated");
       setActivePage(1);
     } catch (err: unknown) {
+      activeJobIdRef.current = null;
       stopActiveTransfers();
       const message = err instanceof Error ? err.message : "حدث خطأ غير متوقع أثناء المعالجة.";
       if (message !== "__ABORTED__") {
@@ -865,7 +997,7 @@ export default function App() {
       }
     }
     },
-    [isOnline, originalPreviewHtml, originalPreviewText, pushOverallTarget, startSmoothAnimator, stopActiveTransfers]
+    [apiConfigIssue, isOnline, originalPreviewHtml, originalPreviewText, pushOverallTarget, startSmoothAnimator, stopActiveTransfers]
   );
 
   const handleQueueOffline = useCallback(async () => {
@@ -902,7 +1034,7 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (!isOnline || !queuedJob || phase === "translating" || autoResumeLockRef.current) return;
+    if (!isOnline || apiConfigIssue || !queuedJob || phase === "translating" || autoResumeLockRef.current) return;
     autoResumeLockRef.current = true;
     const jobToRun = queuedJob;
     setQueuedJob(null);
@@ -910,7 +1042,7 @@ export default function App() {
     void startTranslation(jobToRun.file, jobToRun.bilingual).finally(() => {
       autoResumeLockRef.current = false;
     });
-  }, [isOnline, phase, queuedJob, startTranslation]);
+  }, [apiConfigIssue, isOnline, phase, queuedJob, startTranslation]);
 
   const hasOriginalPreview =
     originalPreviewText !== null || originalPreviewHtml !== null || originalPreviewLoading;
@@ -1046,7 +1178,7 @@ export default function App() {
         <div
           dir="rtl"
           aria-hidden={activePage !== 0}
-          className={`absolute inset-0 overflow-y-auto flex flex-col items-center justify-center px-4 py-6 sm:px-6 ${
+          className={`absolute inset-0 overflow-y-auto flex flex-col items-center justify-center px-4 py-6 sm:px-6 safe-area-top safe-area-bottom ${
             isSwiping ? "" : "transition-transform duration-300 ease-out"
           } ${activePage === 0 ? "pointer-events-auto" : "pointer-events-none"}`}
           style={{
@@ -1113,6 +1245,16 @@ export default function App() {
               aria-label="مترجم المستندات"
               className="w-full bg-white border border-[#D6E4DA] rounded-[24px] p-5 sm:p-6"
             >
+              {apiConfigIssue && (
+                <div
+                  role="alert"
+                  className="mb-4 rounded-2xl border border-[#F2D5D4] bg-[#FDF2F2] px-4 py-3 flex items-start gap-2 text-[12.5px] leading-relaxed text-[#9E3432]"
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                  <span>{apiConfigIssue}</span>
+                </div>
+              )}
+
               {!isOnline && (
                 <div className="mb-4 rounded-2xl border border-[#DCE9DF] bg-[#F8FBF9] px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 text-[12.5px] text-[#5F7366]">
                   <span className="flex items-center gap-2 min-w-0">
@@ -1464,14 +1606,14 @@ export default function App() {
                   </p>
 
                   <div className="mt-5 w-full flex flex-col sm:flex-row items-center gap-2.5">
-                    <a
-                      href={downloadUrl}
-                      download={outputFilename}
-                      className="w-full min-h-[48px] px-5 py-3 rounded-2xl bg-[#2B7A56] hover:bg-[#226345] active:scale-[0.99] text-white text-[15px] font-semibold flex items-center justify-center gap-2 transition-all duration-150 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2B7A56]"
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveOutput()}
+                      className="w-full min-h-[48px] px-5 py-3 rounded-2xl bg-[#2B7A56] hover:bg-[#226345] active:scale-[0.99] text-white text-[15px] font-semibold flex items-center justify-center gap-2 transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2B7A56]"
                     >
                       <Download className="w-5 h-5" aria-hidden="true" />
-                      <span>تحميل المستند</span>
-                    </a>
+                      <span>{nativePlatform ? "حفظ المستند" : "تحميل المستند"}</span>
+                    </button>
 
                     <button
                       type="button"
@@ -1484,7 +1626,26 @@ export default function App() {
                       <Eye className="w-5 h-5" aria-hidden="true" />
                       <span>معاينة</span>
                     </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleShareOutput()}
+                      aria-label="مشاركة المستند المترجم"
+                      className="w-full sm:w-auto min-h-[48px] px-4 py-3 rounded-2xl bg-white border border-[#D6E4DA] hover:bg-[#F8FBF9] text-[#2B7A56] text-[15px] font-semibold flex items-center justify-center gap-2 transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2B7A56]"
+                    >
+                      <Share2 className="w-5 h-5" aria-hidden="true" />
+                      <span className="sm:hidden">مشاركة</span>
+                    </button>
                   </div>
+
+                  {saveFeedback && (
+                    <p
+                      role="status"
+                      className="mt-3 text-[12.5px] font-medium text-[#2B7A56]"
+                    >
+                      {saveFeedback}
+                    </p>
+                  )}
 
                   <button
                     type="button"
@@ -1525,7 +1686,8 @@ export default function App() {
           }}
         >
           {/* Ultra-slim Top Tab Bar (barely takes any vertical screen space) */}
-          <div className="h-9 min-h-[36px] px-2 bg-[#F2F7F3] border-b border-[#DCE9DF] flex items-center justify-between gap-2 shrink-0">
+          <div className="safe-area-top bg-[#F2F7F3] border-b border-[#DCE9DF] shrink-0">
+          <div className="h-9 min-h-[36px] px-2 flex items-center justify-between gap-2">
             <button
               type="button"
               onPointerDown={(e) => e.stopPropagation()}
@@ -1578,22 +1740,33 @@ export default function App() {
               </button>
             </div>
 
-            {downloadUrl ? (
-              <a
-                href={downloadUrl}
-                download={outputFilename}
-                className="h-7 px-2.5 rounded-md bg-[#E8F3EC] hover:bg-[#DCECE2] text-[#2B7A56] text-[12px] font-semibold flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#2B7A56]"
-              >
-                <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>تحميل</span>
-              </a>
+            {downloadUrl && outputBlob ? (
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void handleShareOutput()}
+                  aria-label="مشاركة المستند"
+                  className="h-7 w-7 rounded-md bg-white border border-[#DCE9DF] hover:bg-[#E8F3EC] text-[#2B7A56] flex items-center justify-center transition-colors cursor-pointer shrink-0 focus-visible:outline-2 focus-visible:outline-[#2B7A56]"
+                >
+                  <Share2 className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSaveOutput()}
+                  className="h-7 px-2.5 rounded-md bg-[#E8F3EC] hover:bg-[#DCECE2] text-[#2B7A56] text-[12px] font-semibold flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#2B7A56]"
+                >
+                  <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>{nativePlatform ? "حفظ" : "تحميل"}</span>
+                </button>
+              </div>
             ) : (
               <div className="w-[52px]" aria-hidden="true" />
             )}
           </div>
+          </div>
 
           {/* Full-screen Document Preview Area */}
-          <div className="relative flex-1 min-h-0 w-full bg-white">
+          <div className="relative flex-1 min-h-0 w-full bg-white safe-area-bottom">
             {/* Invisible right-edge swipe strip so users can swipe back smoothly even over iframes */}
             <div
               aria-hidden="true"
