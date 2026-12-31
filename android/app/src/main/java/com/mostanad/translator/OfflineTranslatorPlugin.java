@@ -189,22 +189,30 @@ public class OfflineTranslatorPlugin extends Plugin {
                     codes.addAll(DEFAULT_LANGUAGES);
                 }
 
-                int downloadedModelCount = downloadedCodes.size();
+                int downloadedNonEnCount = 0;
+                for (String dc : downloadedCodes) {
+                    if (!TranslateLanguage.ENGLISH.equals(dc)) {
+                        downloadedNonEnCount++;
+                    }
+                }
 
                 JSArray models = new JSArray();
                 for (String code : codes) {
                     String mlCode = TranslateLanguage.fromLanguageTag(code);
                     if (mlCode == null) continue;
-                    boolean isBuiltIn = false;
-                    boolean isDownloaded = downloadedCodes.contains(mlCode);
+                    boolean isBuiltIn = TranslateLanguage.ENGLISH.equals(mlCode);
+                    boolean isDownloaded = isBuiltIn || downloadedCodes.contains(mlCode);
                     JSObject item = new JSObject();
                     item.put("code", code);
                     item.put("downloaded", isDownloaded);
                     item.put("builtIn", isBuiltIn);
                     item.put("approximateSizeBytes", isBuiltIn ? 0 : APPROX_MODEL_SIZE_BYTES);
-                    if (isDownloaded && totalStorageBytes > 0 && downloadedModelCount > 0) {
-                        item.put("sizeBytes", totalStorageBytes / downloadedModelCount);
-                        item.put("sizeExact", downloadedModelCount == 1);
+                    if (isBuiltIn) {
+                        item.put("sizeBytes", 0);
+                        item.put("sizeExact", false);
+                    } else if (isDownloaded && totalStorageBytes > 0 && downloadedNonEnCount > 0) {
+                        item.put("sizeBytes", totalStorageBytes / downloadedNonEnCount);
+                        item.put("sizeExact", downloadedNonEnCount == 1);
                     } else {
                         item.put("sizeBytes", isDownloaded ? APPROX_MODEL_SIZE_BYTES : 0);
                         item.put("sizeExact", false);
@@ -231,6 +239,16 @@ public class OfflineTranslatorPlugin extends Plugin {
             call.reject("رمز اللغة غير مدعوم.", "INVALID_LANGUAGE");
             return;
         }
+        if (TranslateLanguage.ENGLISH.equals(mlCode)) {
+            JSObject ret = new JSObject();
+            ret.put("ok", true);
+            ret.put("language", lang);
+            ret.put("downloaded", true);
+            ret.put("builtIn", true);
+            call.resolve(ret);
+            return;
+        }
+
         executor.execute(() -> {
             try {
                 TranslateRemoteModel model = new TranslateRemoteModel.Builder(mlCode).build();
@@ -263,6 +281,11 @@ public class OfflineTranslatorPlugin extends Plugin {
             call.reject("رمز اللغة غير مدعوم.", "INVALID_LANGUAGE");
             return;
         }
+        if (TranslateLanguage.ENGLISH.equals(mlCode)) {
+            call.reject("اللغة الإنجليزية مدمجة في محرك ML Kit ولا يمكن حذفها.", "BUILTIN_MODEL");
+            return;
+        }
+
         executor.execute(() -> {
             try {
                 TranslateRemoteModel model = new TranslateRemoteModel.Builder(mlCode).build();
@@ -319,16 +342,18 @@ public class OfflineTranslatorPlugin extends Plugin {
             Translator translator = null;
             try {
                 RemoteModelManager modelManager = RemoteModelManager.getInstance();
-                boolean hasSrc = Tasks.await(
-                    modelManager.isModelDownloaded(new TranslateRemoteModel.Builder(srcMl).build()),
-                    15,
-                    TimeUnit.SECONDS
-                );
-                boolean hasTgt = Tasks.await(
-                    modelManager.isModelDownloaded(new TranslateRemoteModel.Builder(tgtMl).build()),
-                    15,
-                    TimeUnit.SECONDS
-                );
+                boolean hasSrc = TranslateLanguage.ENGLISH.equals(srcMl)
+                    || Tasks.await(
+                        modelManager.isModelDownloaded(new TranslateRemoteModel.Builder(srcMl).build()),
+                        15,
+                        TimeUnit.SECONDS
+                    );
+                boolean hasTgt = TranslateLanguage.ENGLISH.equals(tgtMl)
+                    || Tasks.await(
+                        modelManager.isModelDownloaded(new TranslateRemoteModel.Builder(tgtMl).build()),
+                        15,
+                        TimeUnit.SECONDS
+                    );
 
                 if (!hasSrc || !hasTgt) {
                     String missing = !hasSrc && !hasTgt
