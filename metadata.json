@@ -1,0 +1,6 @@
+{
+  "name": "مترجم المستندات",
+  "description": "تطبيق بسيط واحترافي لترجمة المستندات إلى العربية مع الحفاظ على نفس التنسيق والألوان.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
