@@ -196,10 +196,10 @@ export async function getOfflineModelsStatus(): Promise<ModelsStatusResult> {
       models: SUPPORTED_LANGUAGES.map((lang) => ({
         code: lang.code,
         downloaded: false,
-        builtIn: lang.code === "en",
+        builtIn: false,
         sizeBytes: 0,
         sizeExact: false,
-        approximateSizeBytes: lang.code === "en" ? 0 : 31 * 1024 * 1024,
+        approximateSizeBytes: 31 * 1024 * 1024,
       })),
     };
   }
