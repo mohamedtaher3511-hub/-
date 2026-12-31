@@ -689,10 +689,10 @@ export default function App() {
         const srcStatus = status.models.find((m) => m.code === sourceLang);
         const tgtStatus = status.models.find((m) => m.code === targetLang);
         const missing: string[] = [];
-        if (!srcStatus?.downloaded && !srcStatus?.builtIn) {
+        if (!srcStatus?.downloaded) {
           missing.push(getLanguageInfo(sourceLang).nameAr);
         }
-        if (targetLang !== sourceLang && !tgtStatus?.downloaded && !tgtStatus?.builtIn) {
+        if (targetLang !== sourceLang && !tgtStatus?.downloaded) {
           missing.push(getLanguageInfo(targetLang).nameAr);
         }
         if (missing.length > 0) {
