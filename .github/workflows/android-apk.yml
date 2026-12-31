@@ -53,14 +53,14 @@ jobs:
       - name: Install Node dependencies
         run: npm install --no-audit --no-fund
 
-      - name: Validate VITE_API_BASE_URL policy (if provided)
+      - name: Validate optional VITE_API_BASE_URL policy (if provided)
         run: |
           if [ -n "$VITE_API_BASE_URL" ]; then
-            echo "Checking VITE_API_BASE_URL..."
+            echo "Checking optional VITE_API_BASE_URL..."
             case "$VITE_API_BASE_URL" in
               https://*) ;;
               *)
-                echo "::error::VITE_API_BASE_URL must start with https:// for Android APK builds."
+                echo "::error::VITE_API_BASE_URL must start with https:// when provided for Android APK builds."
                 exit 1
                 ;;
             esac
@@ -71,7 +71,7 @@ jobs:
                 ;;
             esac
           else
-            echo "::warning::VITE_API_BASE_URL is empty. The APK will compile and open, and will display an Arabic configuration notice until rebuilt with a public HTTPS backend URL."
+            echo "VITE_API_BASE_URL is empty — building 100% offline-first local ML Kit APK (no external server required)."
           fi
 
       - name: TypeScript check (lint)
@@ -93,7 +93,7 @@ jobs:
         working-directory: android
         run: ./gradlew assembleDebug --stacktrace --no-daemon
 
-      - name: Verify generated APK artifact
+      - name: Verify generated APK artifact & ABI support
         run: |
           APK_PATH="android/app/build/outputs/apk/debug/app-debug.apk"
           if [ ! -f "$APK_PATH" ]; then
@@ -103,7 +103,14 @@ jobs:
           mkdir -p build-reports
           ls -lh "$APK_PATH" | tee build-reports/apk-info.txt
           sha256sum "$APK_PATH" | tee build-reports/apk-sha256.txt
-          unzip -l "$APK_PATH" | head -n 40 > build-reports/apk-contents-head.txt
+          unzip -l "$APK_PATH" > build-reports/apk-contents-all.txt
+          head -n 40 build-reports/apk-contents-all.txt > build-reports/apk-contents-head.txt
+          grep -q "lib/armeabi-v7a/" build-reports/apk-contents-all.txt || {
+            echo "::error::Missing 32-bit ARM (armeabi-v7a) native libraries inside APK!"
+            exit 1
+          }
+          echo "Verified armeabi-v7a native libraries present." | tee -a build-reports/apk-info.txt
+          grep -E "lib/(armeabi-v7a|arm64-v8a)/" build-reports/apk-contents-all.txt | head -n 40 > build-reports/apk-abis.txt || true
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4

@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "node --test tests/api.test.mjs",
+    "test": "node --test tests/api.test.mjs tests/localTranslator.test.mjs",
     "cap:sync": "npm run build && npx cap sync android",
     "android:assets": "node scripts/generate-android-assets.mjs"
   },

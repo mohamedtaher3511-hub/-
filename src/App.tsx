@@ -1,14 +1,17 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
+  ArrowLeftRight,
   Check,
   ChevronLeft,
   ChevronRight,
   Clock,
   Copy,
   Download,
+  ExternalLink,
   Eye,
   FileText,
+  HardDrive,
   Languages,
   Loader2,
   RotateCcw,
@@ -33,6 +36,7 @@ import {
 import {
   buildApiHeaders,
   getApiConfigIssue,
+  isCloudConfigured,
   isNativeApp,
   resolveApiUrl,
 } from "./lib/apiConfig.ts";
@@ -41,6 +45,30 @@ import {
   shareTranslatedFile,
   subscribeNativeLifecycle,
 } from "./lib/native.ts";
+import {
+  cancelOfflineTranslation,
+  getLanguageInfo,
+  getOfflineModelsStatus,
+  isOfflineEngineAvailable,
+  isRtlLanguage,
+  openSavedFileNative,
+  pickDocumentWithSaf,
+  saveTranslatedToDownloads,
+  shareSavedFileNative,
+  SUPPORTED_LANGUAGES,
+  translateTextsOffline,
+  type SavedDownloadResult,
+} from "./lib/offlineEngine.ts";
+import {
+  buildLocalOriginalPreviewHtml,
+  translateLocalDocument,
+} from "./lib/localDocTranslator.ts";
+import {
+  buildLocalPdfOriginalPreviewHtml,
+  ScannedPdfError,
+  translateLocalPdf,
+} from "./lib/localPdfTranslator.ts";
+import LanguageModelsView from "./components/LanguageModelsView.tsx";
 
 type TranslationPhase = "idle" | "ready" | "translating" | "done";
 type ActiveStepKey = "upload" | "translate" | "download";
@@ -49,6 +77,8 @@ type PreviewTab = "original" | "translated";
 const ACCEPTED_EXTENSIONS = [".pdf", ".docx", ".pptx", ".xlsx", ".html", ".htm", ".txt", ".md", ".csv"];
 const TEXT_EXTENSIONS = new Set([".txt", ".md", ".csv"]);
 const BILINGUAL_STORAGE_KEY = "mostanad_bilingual";
+const SRC_LANG_STORAGE_KEY = "mostanad_src_lang";
+const TGT_LANG_STORAGE_KEY = "mostanad_tgt_lang";
 const LONG_PRESS_MS = 520;
 
 function getExtension(filename: string): string {
@@ -120,12 +150,42 @@ export default function App() {
   const { isInstallable, isInstalled, install } = usePWAInstall();
   const apiConfigIssue = getApiConfigIssue();
   const nativePlatform = isNativeApp();
+  const offlineNativeEngine = isOfflineEngineAvailable();
+  const cloudConfigured = isCloudConfigured();
   const [showInstallGuide, setShowInstallGuide] = useState(false);
+  const [showModelsManager, setShowModelsManager] = useState(false);
+  const [missingModelWarning, setMissingModelWarning] = useState(false);
   const [linkCopied, setLinkCopied] = useState(false);
   const [offlineDoc, setOfflineDoc] = useState<CachedTranslatedDoc | null>(null);
   const [queuedJob, setQueuedJob] = useState<QueuedTranslationJob | null>(null);
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
+  const [savedDownload, setSavedDownload] = useState<SavedDownloadResult | null>(null);
+  const [translationWarnings, setTranslationWarnings] = useState<string[]>([]);
   const autoResumeLockRef = useRef(false);
+
+  const [sourceLang, setSourceLang] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem(SRC_LANG_STORAGE_KEY) || "en";
+    } catch {
+      return "en";
+    }
+  });
+  const [targetLang, setTargetLang] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem(TGT_LANG_STORAGE_KEY) || "ar";
+    } catch {
+      return "ar";
+    }
+  });
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SRC_LANG_STORAGE_KEY, sourceLang);
+      window.localStorage.setItem(TGT_LANG_STORAGE_KEY, targetLang);
+    } catch {
+      // Ignore storage failures
+    }
+  }, [sourceLang, targetLang]);
 
   useEffect(() => {
     void loadLatestOfflineDoc().then((doc) => {
@@ -136,7 +196,7 @@ export default function App() {
     });
   }, []);
 
-  // Persistent Bilingual switch (Original LEFT + Arabic RIGHT inside same output file)
+  // Persistent Bilingual switch (Original LEFT + Target RIGHT inside same output file)
   const [bilingual, setBilingual] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem(BILINGUAL_STORAGE_KEY) === "true";
@@ -192,6 +252,8 @@ export default function App() {
 
   // Transfer & smoothing refs
   const activeJobIdRef = useRef<string | null>(null);
+  const activeOfflineJobIdRef = useRef<string | null>(null);
+  const localCancelRef = useRef(false);
   const downloadUrlRef = useRef<string | null>(null);
   const activeXhrRef = useRef<XMLHttpRequest | null>(null);
   const activeSseRef = useRef<EventSource | null>(null);
@@ -201,6 +263,7 @@ export default function App() {
   const rafRef = useRef<number | null>(null);
   const timerRef = useRef<number | null>(null);
   const showInstallGuideRef = useRef(false);
+  const showModelsManagerRef = useRef(false);
   const activePageRef = useRef<0 | 1>(0);
 
   // Long-press fullscreen timer refs
@@ -300,12 +363,20 @@ export default function App() {
   }, [showInstallGuide]);
 
   useEffect(() => {
+    showModelsManagerRef.current = showModelsManager;
+  }, [showModelsManager]);
+
+  useEffect(() => {
     activePageRef.current = activePage;
   }, [activePage]);
 
   useEffect(() => {
     return subscribeNativeLifecycle({
       onBackButton: () => {
+        if (showModelsManagerRef.current) {
+          setShowModelsManager(false);
+          return true;
+        }
         if (showInstallGuideRef.current) {
           setShowInstallGuide(false);
           return true;
@@ -320,14 +391,14 @@ export default function App() {
       },
       onResume: () => {
         const jid = activeJobIdRef.current;
-        if (jid && !apiConfigIssue) {
+        if (jid && cloudConfigured && !apiConfigIssue) {
           void fetch(resolveApiUrl(`/api/translate/status/${encodeURIComponent(jid)}`), {
             headers: buildApiHeaders(),
           }).catch(() => {});
         }
       },
     });
-  }, [apiConfigIssue]);
+  }, [apiConfigIssue, cloudConfigured]);
 
   useEffect(() => {
     return () => {
@@ -392,17 +463,26 @@ export default function App() {
   const handleReset = useCallback(() => {
     const activeJobId = activeJobIdRef.current;
     activeJobIdRef.current = null;
-    if (activeJobId && !apiConfigIssue) {
+    if (activeJobId && cloudConfigured && !apiConfigIssue) {
       void fetch(resolveApiUrl(`/api/translate/cancel/${encodeURIComponent(activeJobId)}`), {
         method: "POST",
         headers: buildApiHeaders(),
       }).catch(() => {});
+    }
+    localCancelRef.current = true;
+    const offlineJid = activeOfflineJobIdRef.current;
+    activeOfflineJobIdRef.current = null;
+    if (offlineJid) {
+      void cancelOfflineTranslation(offlineJid);
     }
     stopActiveTransfers();
     origPreviewAbortRef.current?.abort();
     revokeUrl(downloadUrl);
     setDownloadUrl(null);
     setOutputBlob(null);
+    setSavedDownload(null);
+    setTranslationWarnings([]);
+    setMissingModelWarning(false);
     setSaveFeedback(null);
     setOutputFilename("");
     setOutputSizeBytes(null);
@@ -446,7 +526,7 @@ export default function App() {
     if (fileInputRef.current) {
       fileInputRef.current.value = "";
     }
-  }, [apiConfigIssue, downloadUrl, revokeUrl, stopActiveTransfers]);
+  }, [apiConfigIssue, cloudConfigured, downloadUrl, revokeUrl, stopActiveTransfers]);
 
   const acceptFile = useCallback(
     async (file: File | undefined | null) => {
@@ -464,6 +544,9 @@ export default function App() {
       origPreviewAbortRef.current?.abort();
       revokeUrl(downloadUrl);
       setDownloadUrl(null);
+      setSavedDownload(null);
+      setTranslationWarnings([]);
+      setMissingModelWarning(false);
       setVisualPreviewHtml(null);
       setPreviewText(null);
       setOriginalPreviewHtml(null);
@@ -473,13 +556,27 @@ export default function App() {
       setPhase("ready");
       setPreviewTab("original");
 
-      if (TEXT_EXTENSIONS.has(ext)) {
+      if (ext === ".txt" || ext === ".md") {
         const txt = await file.text().catch(() => null);
         setOriginalPreviewText(txt);
-      } else if (ext === ".html" || ext === ".htm") {
-        const html = await file.text().catch(() => null);
+      } else if (ext === ".csv" || ext === ".html" || ext === ".htm") {
+        const html = await buildLocalOriginalPreviewHtml(file).catch(() => null);
         setOriginalPreviewHtml(html);
-      } else if (isOnline && !apiConfigIssue) {
+      } else if (ext === ".docx" || ext === ".pptx" || ext === ".xlsx") {
+        setOriginalPreviewLoading(true);
+        buildLocalOriginalPreviewHtml(file)
+          .then((html) => {
+            if (html) setOriginalPreviewHtml(html);
+          })
+          .catch(() => {})
+          .finally(() => setOriginalPreviewLoading(false));
+      } else if (ext === ".pdf") {
+        setOriginalPreviewLoading(true);
+        buildLocalPdfOriginalPreviewHtml(file)
+          .then((html) => setOriginalPreviewHtml(html))
+          .catch(() => {})
+          .finally(() => setOriginalPreviewLoading(false));
+      } else if (isOnline && cloudConfigured && !apiConfigIssue) {
         const controller = new AbortController();
         origPreviewAbortRef.current = controller;
         setOriginalPreviewLoading(true);
@@ -497,9 +594,7 @@ export default function App() {
               setOriginalPreviewHtml(data.html);
             }
           })
-          .catch(() => {
-            // Ignore abort or transient preview error
-          })
+          .catch(() => {})
           .finally(() => {
             if (!controller.signal.aborted) {
               setOriginalPreviewLoading(false);
@@ -507,7 +602,7 @@ export default function App() {
           });
       }
     },
-    [apiConfigIssue, downloadUrl, isOnline, revokeUrl]
+    [apiConfigIssue, cloudConfigured, downloadUrl, isOnline, revokeUrl]
   );
 
   const handleOpenOfflineDoc = useCallback(() => {
@@ -532,21 +627,42 @@ export default function App() {
   const handleSaveOutput = useCallback(async () => {
     if (!outputBlob || !outputFilename) return;
     try {
-      const result = await saveTranslatedFile(outputBlob, outputFilename);
-      setSaveFeedback(
-        result.native
-          ? `تم حفظ الملف في: ${result.locationLabel}`
-          : "تم بدء تنزيل الملف."
-      );
-      window.setTimeout(() => setSaveFeedback(null), 4000);
+      if (offlineNativeEngine) {
+        const saved = await saveTranslatedToDownloads(outputBlob, outputFilename);
+        setSavedDownload(saved);
+        setSaveFeedback(`تم الحفظ في: ${saved.relativePath}`);
+      } else {
+        const result = await saveTranslatedFile(outputBlob, outputFilename);
+        setSaveFeedback(
+          result.native
+            ? `تم حفظ الملف في: ${result.locationLabel}`
+            : "تم بدء تنزيل الملف."
+        );
+      }
+      window.setTimeout(() => setSaveFeedback(null), 5000);
     } catch {
       setErrorMessage("تعذر حفظ الملف على الجهاز. تحقق من مساحة التخزين والأذونات.");
     }
-  }, [outputBlob, outputFilename]);
+  }, [offlineNativeEngine, outputBlob, outputFilename]);
+
+  const handleOpenSavedOutput = useCallback(async () => {
+    if (!savedDownload) return;
+    try {
+      await openSavedFileNative(savedDownload.uri, savedDownload.mimeType);
+    } catch (err: unknown) {
+      setErrorMessage(
+        err instanceof Error ? err.message : "لا يوجد تطبيق على الجهاز لفتح هذا النوع من الملفات."
+      );
+    }
+  }, [savedDownload]);
 
   const handleShareOutput = useCallback(async () => {
     if (!outputBlob || !outputFilename) return;
     try {
+      if (savedDownload && offlineNativeEngine) {
+        await shareSavedFileNative(savedDownload.uri, savedDownload.mimeType);
+        return;
+      }
       const shared = await shareTranslatedFile(outputBlob, outputFilename);
       if (!shared) {
         await handleSaveOutput();
@@ -557,7 +673,220 @@ export default function App() {
         setErrorMessage("تعذرت مشاركة الملف عبر تطبيقات الجهاز.");
       }
     }
-  }, [handleSaveOutput, outputBlob, outputFilename]);
+  }, [handleSaveOutput, offlineNativeEngine, outputBlob, outputFilename, savedDownload]);
+
+  const startLocalOfflineTranslation = useCallback(
+    async (fileToTranslate: File, useBilingual: boolean) => {
+      setErrorMessage(null);
+      setMissingModelWarning(false);
+      setTranslationWarnings([]);
+      setSavedDownload(null);
+      setSaveFeedback(null);
+
+      // Verify both language models exist locally BEFORE starting (no fake success, no silent download)
+      try {
+        const status = await getOfflineModelsStatus();
+        const srcStatus = status.models.find((m) => m.code === sourceLang);
+        const tgtStatus = status.models.find((m) => m.code === targetLang);
+        const missing: string[] = [];
+        if (!srcStatus?.downloaded && !srcStatus?.builtIn) {
+          missing.push(getLanguageInfo(sourceLang).nameAr);
+        }
+        if (targetLang !== sourceLang && !tgtStatus?.downloaded && !tgtStatus?.builtIn) {
+          missing.push(getLanguageInfo(targetLang).nameAr);
+        }
+        if (missing.length > 0) {
+          setMissingModelWarning(true);
+          setErrorMessage(
+            `نموذج اللغة (${missing.join(" و ")}) غير محمّل على الجهاز بعد. نزّله مرة واحدة من صفحة نماذج اللغات ثم اعمل بدون إنترنت.`
+          );
+          return;
+        }
+      } catch (err: unknown) {
+        setErrorMessage(
+          err instanceof Error ? err.message : "تعذر التحقق من نماذج اللغات المحلية."
+        );
+        return;
+      }
+
+      stopActiveTransfers();
+      localCancelRef.current = false;
+      const jobId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      activeOfflineJobIdRef.current = jobId;
+
+      setSelectedFile(fileToTranslate);
+      setBilingual(useBilingual);
+      setPhase("translating");
+      setActiveStep("translate");
+      setOverallDisplayPercent(2);
+      setOverallEta(null);
+      setOverallElapsed(0);
+      setTranslatePercent(2);
+      setTranslateEta(null);
+      setTranslateStageText("جاري قراءة المستند محلياً...");
+
+      const nowMs = performance.now();
+      progressAnimRef.current = {
+        targetOverall: 3,
+        currentOverall: 2,
+        targetTranslate: 3,
+        currentTranslate: 2,
+        crawlTranslateMax: 12,
+        lastMilestonedFrac: 0,
+        processStartMs: nowMs,
+        translateStartMs: nowMs,
+        aiStartMs: nowMs,
+        lastRafMs: nowMs,
+        smoothedOverallEta: null,
+        smoothedTranslateEta: null,
+        lastEtaTickMs: nowMs,
+      };
+      startSmoothAnimator();
+      timerRef.current = window.setInterval(() => {
+        const anim = progressAnimRef.current;
+        if (anim.processStartMs !== null) {
+          setOverallElapsed(Math.floor((performance.now() - anim.processStartMs) / 1000));
+        }
+      }, 400);
+
+      try {
+        const bytes = new Uint8Array(await fileToTranslate.arrayBuffer());
+        const ext = getExtension(fileToTranslate.name);
+        const targetRtl = isRtlLanguage(targetLang);
+
+        const onProgress = (frac: number, stageText: string) => {
+          const clamped = Math.max(0, Math.min(1, frac));
+          setTranslateStageText(stageText);
+          progressAnimRef.current.targetTranslate = Math.max(
+            progressAnimRef.current.targetTranslate,
+            clamped * 100
+          );
+          progressAnimRef.current.crawlTranslateMax = Math.min(96, clamped * 100 + 8);
+          pushOverallTarget(5 + clamped * 88);
+          const elapsed = (performance.now() - nowMs) / 1000;
+          if (clamped >= 0.12 && clamped < 0.98 && elapsed >= 1) {
+            const rem = Math.max(1, elapsed * ((1 - clamped) / clamped));
+            setTranslateEta(rem);
+            setOverallEta(rem + 0.5);
+          }
+        };
+
+        const translateBatch = (
+          texts: string[],
+          onBatchProgress?: (done: number, total: number) => void
+        ) =>
+          translateTextsOffline(sourceLang, targetLang, texts, jobId, onBatchProgress);
+
+        const result =
+          ext === ".pdf"
+            ? await translateLocalPdf({
+                data: bytes,
+                filename: fileToTranslate.name,
+                sourceLang,
+                targetLang,
+                targetRtl,
+                bilingual: useBilingual,
+                translateBatch,
+                onProgress,
+                isCancelled: () => localCancelRef.current,
+              })
+            : await translateLocalDocument({
+                data: bytes,
+                filename: fileToTranslate.name,
+                sourceLang,
+                targetLang,
+                targetRtl,
+                bilingual: useBilingual,
+                translateBatch,
+                onProgress,
+                isCancelled: () => localCancelRef.current,
+              });
+
+        if (result.cancelled || localCancelRef.current) {
+          activeOfflineJobIdRef.current = null;
+          stopActiveTransfers();
+          setPhase("ready");
+          return;
+        }
+
+        const outArrayBuffer = result.outputBytes.buffer.slice(
+          result.outputBytes.byteOffset,
+          result.outputBytes.byteOffset + result.outputBytes.byteLength
+        ) as ArrayBuffer;
+        const blob = new Blob([outArrayBuffer], { type: result.mimeType });
+        const objectUrl = URL.createObjectURL(blob);
+
+        // Automatically save output to Downloads/ترجمة/ via MediaStore (never prompts for folder)
+        let savedInfo: SavedDownloadResult | null = null;
+        try {
+          setTranslateStageText("جاري حفظ الملف في Downloads/ترجمة/...");
+          savedInfo = await saveTranslatedToDownloads(blob, result.outputFilename);
+          setSavedDownload(savedInfo);
+          setSaveFeedback(`تم الحفظ تلقائياً في: ${savedInfo.relativePath}`);
+        } catch {
+          setSaveFeedback("تم تجهيز الملف — اضغط حفظ لمحاولة الحفظ في التنزيلات.");
+        }
+
+        activeOfflineJobIdRef.current = null;
+        stopActiveTransfers();
+        revokeUrl(downloadUrl);
+        setDownloadUrl(objectUrl);
+        setOutputBlob(blob);
+        setOutputFilename(savedInfo?.displayName || result.outputFilename);
+        setOutputSizeBytes(blob.size);
+        setVisualPreviewHtml(result.previewHtml);
+        setPreviewText(result.previewText);
+        if (result.originalPreviewHtml) setOriginalPreviewHtml(result.originalPreviewHtml);
+        if (result.originalPreviewText !== null) setOriginalPreviewText(result.originalPreviewText);
+        setTranslationWarnings(result.warnings);
+        setOverallDisplayPercent(100);
+        setTranslatePercent(100);
+        setOverallEta(0);
+        setTranslateEta(0);
+        setPhase("done");
+
+        const cachedPayload = {
+          outputFilename: savedInfo?.displayName || result.outputFilename,
+          sizeBytes: blob.size,
+          blob,
+          previewHtml: result.previewHtml,
+          previewText: result.previewText,
+          originalPreviewHtml: result.originalPreviewHtml || originalPreviewHtml,
+          originalPreviewText: result.originalPreviewText ?? originalPreviewText,
+        };
+        void saveTranslatedDocOffline(cachedPayload).then(() => {
+          setOfflineDoc({ ...cachedPayload, id: "latest", savedAt: Date.now() });
+        });
+
+        setPreviewTab("translated");
+        setActivePage(1);
+      } catch (err: unknown) {
+        activeOfflineJobIdRef.current = null;
+        stopActiveTransfers();
+        if (err instanceof ScannedPdfError) {
+          setErrorMessage(err.message);
+        } else {
+          const msg = err instanceof Error ? err.message : "فشلت الترجمة المحلية للمستند.";
+          if (msg.includes("غير محمّل") || msg.includes("MODEL_NOT_DOWNLOADED")) {
+            setMissingModelWarning(true);
+          }
+          setErrorMessage(msg);
+        }
+        setPhase("ready");
+      }
+    },
+    [
+      downloadUrl,
+      originalPreviewHtml,
+      originalPreviewText,
+      pushOverallTarget,
+      revokeUrl,
+      sourceLang,
+      startSmoothAnimator,
+      stopActiveTransfers,
+      targetLang,
+    ]
+  );
 
   const startTranslation = useCallback(
     async (fileToTranslate: File, useBilingual: boolean) => {
@@ -1026,6 +1355,10 @@ export default function App() {
 
   const handleTranslate = () => {
     if (!selectedFile) return;
+    if (offlineNativeEngine) {
+      void startLocalOfflineTranslation(selectedFile, bilingual);
+      return;
+    }
     if (!isOnline) {
       void handleQueueOffline();
       return;
@@ -1034,7 +1367,17 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (!isOnline || apiConfigIssue || !queuedJob || phase === "translating" || autoResumeLockRef.current) return;
+    if (
+      offlineNativeEngine ||
+      !isOnline ||
+      !cloudConfigured ||
+      apiConfigIssue ||
+      !queuedJob ||
+      phase === "translating" ||
+      autoResumeLockRef.current
+    ) {
+      return;
+    }
     autoResumeLockRef.current = true;
     const jobToRun = queuedJob;
     setQueuedJob(null);
@@ -1042,7 +1385,7 @@ export default function App() {
     void startTranslation(jobToRun.file, jobToRun.bilingual).finally(() => {
       autoResumeLockRef.current = false;
     });
-  }, [apiConfigIssue, isOnline, phase, queuedJob, startTranslation]);
+  }, [apiConfigIssue, cloudConfigured, isOnline, offlineNativeEngine, phase, queuedJob, startTranslation]);
 
   const hasOriginalPreview =
     originalPreviewText !== null || originalPreviewHtml !== null || originalPreviewLoading;
@@ -1078,6 +1421,18 @@ export default function App() {
   const handleDropzoneClick = () => {
     if (longPressTriggeredRef.current) {
       longPressTriggeredRef.current = false;
+      return;
+    }
+    if (offlineNativeEngine) {
+      void pickDocumentWithSaf()
+        .then((file) => {
+          if (file) void acceptFile(file);
+        })
+        .catch((err: unknown) => {
+          setErrorMessage(
+            err instanceof Error ? err.message : "تعذر فتح مدير الملفات على الجهاز."
+          );
+        });
       return;
     }
     fileInputRef.current?.click();
@@ -1206,7 +1561,17 @@ export default function App() {
               </div>
 
               <div className="flex items-center gap-1.5 shrink-0">
-                {!isInstalled && (
+                <button
+                  type="button"
+                  onClick={() => setShowModelsManager(true)}
+                  aria-label="إدارة نماذج اللغات للعمل بدون إنترنت"
+                  className="min-h-[40px] px-3 rounded-xl bg-white border border-[#D6E4DA] hover:bg-[#E8F3EC] text-[#2B7A56] text-[13px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#2B7A56]"
+                >
+                  <HardDrive className="w-4 h-4" aria-hidden="true" />
+                  <span className="hidden sm:inline">النماذج</span>
+                </button>
+
+                {!isInstalled && !nativePlatform && (
                   <button
                     type="button"
                     onClick={() => {
@@ -1217,7 +1582,7 @@ export default function App() {
                         setShowInstallGuide(true);
                       }
                     }}
-                    aria-label="تثبيت التطبيق أو تحويله إلى APK"
+                    aria-label="تثبيت التطبيق"
                     className="min-h-[40px] px-3 rounded-xl bg-[#2B7A56] hover:bg-[#226345] text-white text-[13px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#2B7A56]"
                   >
                     <Smartphone className="w-4 h-4" aria-hidden="true" />
@@ -1245,7 +1610,7 @@ export default function App() {
               aria-label="مترجم المستندات"
               className="w-full bg-white border border-[#D6E4DA] rounded-[24px] p-5 sm:p-6"
             >
-              {apiConfigIssue && (
+              {!offlineNativeEngine && apiConfigIssue && (
                 <div
                   role="alert"
                   className="mb-4 rounded-2xl border border-[#F2D5D4] bg-[#FDF2F2] px-4 py-3 flex items-start gap-2 text-[12.5px] leading-relaxed text-[#9E3432]"
@@ -1259,7 +1624,11 @@ export default function App() {
                 <div className="mb-4 rounded-2xl border border-[#DCE9DF] bg-[#F8FBF9] px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 text-[12.5px] text-[#5F7366]">
                   <span className="flex items-center gap-2 min-w-0">
                     <WifiOff className="w-4 h-4 text-[#2B7A56] shrink-0" aria-hidden="true" />
-                    <span>بدون إنترنت — يمكنك معاينة آخر مستند أو حفظ ملف للانتظار</span>
+                    <span>
+                      {offlineNativeEngine
+                        ? "Offline — اختيار الملفات والترجمة المحلية والحفظ تعمل عبر النماذج المحمّلة"
+                        : "بدون إنترنت — يمكنك معاينة آخر مستند أو حفظ ملف للانتظار"}
+                    </span>
                   </span>
                   {offlineDoc && (
                     <button
@@ -1385,9 +1754,53 @@ export default function App() {
                 </div>
               )}
 
+              {/* Language Pair Selector (Idle + Ready) */}
+              {(phase === "idle" || phase === "ready") && (
+                <div className="mt-3.5 flex items-center gap-2 rounded-2xl border border-[#E2EDE5] bg-[#FAFDFB] px-3 py-2.5">
+                  <select
+                    aria-label="لغة المستند الأصلية"
+                    value={sourceLang}
+                    onChange={(e) => setSourceLang(e.target.value)}
+                    className="flex-1 min-w-0 h-9 rounded-xl border border-[#D6E4DA] bg-white px-2.5 text-[13px] font-medium text-[#16241B] focus:outline-2 focus:outline-[#2B7A56]"
+                  >
+                    {SUPPORTED_LANGUAGES.map((lang) => (
+                      <option key={`src-${lang.code}`} value={lang.code}>
+                        من: {lang.nameAr}
+                      </option>
+                    ))}
+                  </select>
+
+                  <button
+                    type="button"
+                    aria-label="تبديل اللغات"
+                    onClick={() => {
+                      const prevSrc = sourceLang;
+                      setSourceLang(targetLang);
+                      setTargetLang(prevSrc);
+                    }}
+                    className="h-9 w-9 rounded-xl border border-[#D6E4DA] bg-white hover:bg-[#E8F3EC] text-[#2B7A56] flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+                  >
+                    <ArrowLeftRight className="w-4 h-4" aria-hidden="true" />
+                  </button>
+
+                  <select
+                    aria-label="لغة الترجمة المستهدفة"
+                    value={targetLang}
+                    onChange={(e) => setTargetLang(e.target.value)}
+                    className="flex-1 min-w-0 h-9 rounded-xl border border-[#D6E4DA] bg-white px-2.5 text-[13px] font-medium text-[#16241B] focus:outline-2 focus:outline-[#2B7A56]"
+                  >
+                    {SUPPORTED_LANGUAGES.map((lang) => (
+                      <option key={`tgt-${lang.code}`} value={lang.code}>
+                        إلى: {lang.nameAr}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               {/* Always-Visible Persistent "ثنائي اللغة" Switch (Idle + Ready) */}
               {(phase === "idle" || phase === "ready") && (
-                <div className="mt-3.5 flex items-center justify-between gap-3 rounded-2xl border border-[#E2EDE5] bg-[#FAFDFB] px-4 py-3">
+                <div className="mt-3 flex items-center justify-between gap-3 rounded-2xl border border-[#E2EDE5] bg-[#FAFDFB] px-4 py-3">
                   <div className="text-right min-w-0">
                     <span
                       id="bilingual-label"
@@ -1396,7 +1809,7 @@ export default function App() {
                       ثنائي اللغة
                     </span>
                     <span className="block text-[12px] text-[#5F7366]">
-                      الملف الأصلي على اليسار والعربية على اليمين
+                      النص الأصلي بجانب الترجمة ({getLanguageInfo(targetLang).nameAr})
                     </span>
                   </div>
                   <button
@@ -1425,10 +1838,15 @@ export default function App() {
                   onClick={handleTranslate}
                   className="mt-3.5 w-full min-h-[48px] px-6 py-3 rounded-2xl bg-[#2B7A56] hover:bg-[#226345] active:scale-[0.99] text-white text-[15px] font-semibold flex items-center justify-center gap-2.5 transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2B7A56]"
                 >
-                  {isOnline ? (
+                  {offlineNativeEngine ? (
                     <>
                       <Languages className="w-5 h-5" aria-hidden="true" />
-                      <span>ترجمة إلى العربية</span>
+                      <span>ترجمة محلية إلى {getLanguageInfo(targetLang).nameAr}</span>
+                    </>
+                  ) : isOnline ? (
+                    <>
+                      <Languages className="w-5 h-5" aria-hidden="true" />
+                      <span>ترجمة إلى {getLanguageInfo(targetLang).nameAr}</span>
                     </>
                   ) : (
                     <>
@@ -1606,14 +2024,25 @@ export default function App() {
                   </p>
 
                   <div className="mt-5 w-full flex flex-col sm:flex-row items-center gap-2.5">
-                    <button
-                      type="button"
-                      onClick={() => void handleSaveOutput()}
-                      className="w-full min-h-[48px] px-5 py-3 rounded-2xl bg-[#2B7A56] hover:bg-[#226345] active:scale-[0.99] text-white text-[15px] font-semibold flex items-center justify-center gap-2 transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2B7A56]"
-                    >
-                      <Download className="w-5 h-5" aria-hidden="true" />
-                      <span>{nativePlatform ? "حفظ المستند" : "تحميل المستند"}</span>
-                    </button>
+                    {savedDownload && offlineNativeEngine ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleOpenSavedOutput()}
+                        className="w-full min-h-[48px] px-5 py-3 rounded-2xl bg-[#2B7A56] hover:bg-[#226345] active:scale-[0.99] text-white text-[15px] font-semibold flex items-center justify-center gap-2 transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2B7A56]"
+                      >
+                        <ExternalLink className="w-5 h-5" aria-hidden="true" />
+                        <span>فتح الملف</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void handleSaveOutput()}
+                        className="w-full min-h-[48px] px-5 py-3 rounded-2xl bg-[#2B7A56] hover:bg-[#226345] active:scale-[0.99] text-white text-[15px] font-semibold flex items-center justify-center gap-2 transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2B7A56]"
+                      >
+                        <Download className="w-5 h-5" aria-hidden="true" />
+                        <span>{nativePlatform ? "حفظ المستند" : "تحميل المستند"}</span>
+                      </button>
+                    )}
 
                     <button
                       type="button"
@@ -1638,13 +2067,30 @@ export default function App() {
                     </button>
                   </div>
 
-                  {saveFeedback && (
+                  {savedDownload && (
+                    <p
+                      role="status"
+                      className="mt-3 text-[12.5px] font-medium text-[#2B7A56] break-all"
+                    >
+                      تم الحفظ في: {savedDownload.relativePath}
+                    </p>
+                  )}
+
+                  {!savedDownload && saveFeedback && (
                     <p
                       role="status"
                       className="mt-3 text-[12.5px] font-medium text-[#2B7A56]"
                     >
                       {saveFeedback}
                     </p>
+                  )}
+
+                  {translationWarnings.length > 0 && (
+                    <div className="mt-3 w-full rounded-xl border border-[#DCE9DF] bg-[#F8FBF9] px-3.5 py-2.5 text-right text-[12px] leading-relaxed text-[#5F7366] space-y-1">
+                      {translationWarnings.map((w, i) => (
+                        <p key={i}>{w}</p>
+                      ))}
+                    </div>
                   )}
 
                   <button
@@ -1662,10 +2108,22 @@ export default function App() {
               {errorMessage && (
                 <div
                   role="alert"
-                  className="mt-4 flex items-center justify-center gap-2 text-[13px] text-[#9E3432] bg-[#FDF2F2] border border-[#F2D5D4] rounded-xl px-4 py-2.5"
+                  className="mt-4 flex flex-col items-center justify-center gap-2 text-[13px] text-[#9E3432] bg-[#FDF2F2] border border-[#F2D5D4] rounded-xl px-4 py-3 text-center"
                 >
-                  <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
-                  <span>{errorMessage}</span>
+                  <div className="flex items-start justify-center gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                    <span>{errorMessage}</span>
+                  </div>
+                  {missingModelWarning && (
+                    <button
+                      type="button"
+                      onClick={() => setShowModelsManager(true)}
+                      className="mt-1 min-h-[36px] px-4 rounded-xl bg-[#2B7A56] hover:bg-[#226345] text-white text-[12.5px] font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      <HardDrive className="w-4 h-4" aria-hidden="true" />
+                      <span>فتح نماذج اللغات</span>
+                    </button>
+                  )}
                 </div>
               )}
             </section>
@@ -1905,6 +2363,15 @@ export default function App() {
               </button>
             </div>
           </div>
+        </div>
+      )}
+      {/* Full-Screen Language Models Manager */}
+      {showModelsManager && (
+        <div className="fixed inset-0 z-50 bg-[#F2F7F3]">
+          <LanguageModelsView
+            isOnline={isOnline}
+            onBack={() => setShowModelsManager(false)}
+          />
         </div>
       )}
     </div>

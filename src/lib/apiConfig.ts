@@ -29,15 +29,22 @@ export function isAndroidNativeApp(): boolean {
   }
 }
 
+export function isCloudConfigured(): boolean {
+  const raw = readRawBaseUrl();
+  if (!raw) {
+    // On web, same-origin Express backend is used when available
+    return !isNativeApp();
+  }
+  return getApiConfigIssue() === null;
+}
+
 export function getApiConfigIssue(): string | null {
   const raw = readRawBaseUrl();
   const native = isNativeApp();
   const isProd = Boolean(import.meta.env.PROD);
 
   if (!raw) {
-    if (native) {
-      return "لم يتم ضبط عنوان خادم الترجمة (VITE_API_BASE_URL) في نسخة التطبيق. يرجى بناء APK مع عنوان خادم HTTPS صحيح.";
-    }
+    // Local on-device ML Kit mode requires no external server URL on Android
     return null;
   }
 
