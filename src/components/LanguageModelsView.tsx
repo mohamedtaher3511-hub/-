@@ -198,9 +198,11 @@ export default function LanguageModelsView({
               models.map((item) => {
                 const info = getLanguageInfo(item.code);
                 const isBusy = busyCode === item.code;
-                const sizeLabel = item.downloaded
-                  ? formatModelSize(item.sizeBytes || item.approximateSizeBytes, item.sizeExact)
-                  : formatModelSize(item.approximateSizeBytes, false);
+                const sizeLabel = item.builtIn
+                  ? "مدمج في المحرك"
+                  : item.downloaded
+                    ? formatModelSize(item.sizeBytes || item.approximateSizeBytes, item.sizeExact)
+                    : formatModelSize(item.approximateSizeBytes, false);
 
                 return (
                   <div
@@ -215,14 +217,21 @@ export default function LanguageModelsView({
                         </span>
                       </p>
                       <p className="text-[12px] text-[#5F7366] mt-0.5 tabular-nums">
-                        {item.downloaded
-                          ? `محمّل وجاهز بدون نت · ${sizeLabel}`
-                          : `غير محمّل · يتطلب تنزيل أول مرة (${sizeLabel})`}
+                        {item.builtIn
+                          ? "جاهز دائماً · مدمج في ML Kit"
+                          : item.downloaded
+                            ? `محمّل وجاهز بدون نت · ${sizeLabel}`
+                            : `غير محمّل · يتطلب تنزيل أول مرة (${sizeLabel})`}
                       </p>
                     </div>
 
                     <div className="shrink-0">
-                      {item.downloaded ? (
+                      {item.builtIn ? (
+                        <span className="min-h-[36px] px-3 text-[12.5px] font-medium text-[#2B7A56] flex items-center gap-1">
+                          <Check className="w-4 h-4" aria-hidden="true" />
+                          <span>جاهز</span>
+                        </span>
+                      ) : item.downloaded ? (
                         <button
                           type="button"
                           onClick={() => void handleDelete(item.code)}
